@@ -7,10 +7,13 @@ Type `/gold` in your Discord server and the bot replies with an XAUUSD briefing:
 - **USD calendar:** high and medium-impact US events in the next 36 hours (Romania time), with a warning when high-impact data is less than 3 hours away
 - **Key levels:** previous day high/low/close, 5-day high/low, today's Asian range
 - **Order blocks and fair value gaps** (1h, unmitigated) above and below price
-- **Setups:** up to two limit-order plans at the nearest order blocks (entry, stop-loss, take-profit, R multiple, with or against the trend), and the risk per 0.01 lot checked against your max loss
+- **Setups:** up to two limit-order plans at the nearest order blocks (entry, stop-loss, take-profit, R multiple, with or against the trend) and the risk per 0.01 lot
+- **Personal sizing (optional):** `/gold max_loss:25` adds the lot size that fits a $25 loss at the stop for each setup, or says to skip it if even 0.01 lot is too much. Without it, the briefing has no personal numbers, so it suits a shared server
 - **Headlines:** gold and macro news from the last 24 hours
 
-It only reads free market data and replies. **It cannot place trades.** The setups are rules-based zones, not advice. XAUUSD at XTB is a leveraged CFD, so practise on the demo first.
+It only reads free market data and replies. **It cannot place trades.** The setups are rules-based zones, not advice. Gold CFDs are leveraged, so practise on a demo first. Sizing assumes 100 oz per 1.00 lot (0.01 lot = 1 oz), which is common (XTB's GOLD included); check your broker.
+
+Several people can use it at once: briefings asked for within 60 seconds of each other reuse the same data.
 
 ## 1. Create the bot (once)
 

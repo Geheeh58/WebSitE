@@ -27,11 +27,12 @@ _lock = asyncio.Lock()
 
 
 @tree.command(name="gold", description="XAUUSD briefing: price, trend, macro, USD events, levels, order blocks, setups, news")
-async def gold(interaction: discord.Interaction):
+@app_commands.describe(max_loss="Optional: your max loss per trade in USD, to size each setup in lots (e.g. 25)")
+async def gold(interaction: discord.Interaction, max_loss: app_commands.Range[float, 1, 100000] = None):
     await interaction.response.defer(thinking=True)
     try:
-        async with _lock:  # one briefing at a time: be polite to the free data sources
-            text = await asyncio.wait_for(asyncio.to_thread(analysis.briefing), timeout=90)
+        async with _lock:  # one fetch at a time; briefings within 60 s reuse the same data
+            text = await asyncio.wait_for(asyncio.to_thread(analysis.briefing, max_loss), timeout=90)
     except Exception as e:  # say what failed instead of going silent
         await interaction.followup.send("Gold briefing failed: %s: %s" % (type(e).__name__, e))
         return

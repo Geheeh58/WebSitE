@@ -28,9 +28,10 @@ RO = ZoneInfo("Europe/Bucharest")
 NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
-# User's risk rules (keep in sync with trader/config.json)
-MAX_LOSS_USD = 2.25
-OZ_PER_MIN_LOT = 1.0  # XTB GOLD: 0.01 lot = 1 oz, so $1 move = $1 per 0.01 lot (check in xStation)
+# Contract size: most CFD brokers (XTB GOLD included) use 100 oz per 1.00 lot, so
+# 0.01 lot = 1 oz and a $1 move = $1 per 0.01 lot. Check your broker's spec.
+OZ_PER_LOT = 100.0
+MIN_LOT = 0.01
 
 
 # ---------------------------------------------------------------- data
@@ -340,7 +341,14 @@ def _ro(t):
     return t.astimezone(RO).strftime("%a %H:%M")
 
 
-def format_briefing(r):
+def size_lots(max_loss, stop_dist):
+    """Largest lot size (in MIN_LOT steps) whose loss at the stop fits max_loss. 0 if even MIN_LOT does not."""
+    per_min_lot = stop_dist * OZ_PER_LOT * MIN_LOT
+    steps = math.floor(max_loss / per_min_lot + 1e-9) if per_min_lot > 0 else 0
+    return round(steps * MIN_LOT, 2), per_min_lot
+
+
+def format_briefing(r, max_loss=None):
     S = r["S"]
     lines = []
     lines.append("**🥇 GOLD (XAUUSD) briefing, %s Romania**" % r["now"].astimezone(RO).strftime("%a %d %b %H:%M"))
@@ -415,15 +423,17 @@ def format_briefing(r):
         for side, entry, stop, tgt, ob, with_trend in r["setups"]:
             risk = abs(entry - stop)
             rr = abs(tgt - entry) / risk
-            risk_min_lot = risk * OZ_PER_MIN_LOT
             dist = abs(r["px"] - S(entry))
+            lots, per_min_lot = size_lots(max_loss or 0, risk)
             lines.append("**%s %s** at %s · SL %s · TP %s · %.1fR · %s"
                          % ("🟢" if side == "LONG" else "🔴", side, _p(S(entry)), _p(S(stop)), _p(S(tgt)), rr,
                             "with trend" if with_trend else "counter-trend (lower quality)"))
-            lines.append("   Zone: %s OB %s–%s, %.1f ATR away. Risk $%.2f per 0.01 lot%s"
-                         % (ob["type"], _p(S(ob["lo"])), _p(S(ob["hi"])), dist / r["a1"], risk_min_lot,
-                            "" if risk_min_lot <= MAX_LOSS_USD else
-                            " ⚠️ over your $%.2f max loss even at the minimum size" % MAX_LOSS_USD))
+            sizing = "Risk $%.2f per %.2f lot" % (per_min_lot, MIN_LOT)
+            if max_loss:
+                sizing += (" → for a $%g max loss: **%.2f lot** (loss at SL $%.2f)" % (max_loss, lots, lots / MIN_LOT * per_min_lot)
+                           if lots >= MIN_LOT else " → doesn't fit a $%g max loss even at %.2f lot: skip" % (max_loss, MIN_LOT))
+            lines.append("   Zone: %s OB %s–%s, %.1f ATR away. %s"
+                         % (ob["type"], _p(S(ob["lo"])), _p(S(ob["hi"])), dist / r["a1"], sizing))
         lines.append("_Only take a setup if price reaches the zone and reacts; cancel it if price closes through the zone first._")
 
     # news
@@ -436,9 +446,11 @@ def format_briefing(r):
         lines.append("**Headlines:** none in the last 24h (or feed unavailable).")
 
     lines.append("")
-    lines.append("_Levels from GC=F futures shifted by %+.2f to spot; your broker's GOLD price can differ by a few dollars. "
-                 "XAUUSD at XTB is a leveraged CFD, outside your shares-only rules: practise on the demo first. "
-                 "Nothing was placed. Not financial advice._" % r["shift"])
+    if not max_loss:
+        lines.append("_Tip: `/gold max_loss:25` sizes each setup to your own max loss in USD._")
+    lines.append("_Levels from GC=F futures shifted by %+.2f to spot; your broker's price can differ by a few dollars. "
+                 "Sizing assumes 100 oz per lot (0.01 lot = 1 oz); check your broker. Gold CFDs are leveraged: "
+                 "practise on a demo first. Nothing was placed. Not financial advice._" % r["shift"])
     return "\n".join(lines)
 
 
@@ -454,8 +466,15 @@ def chunks(text, limit=1900):
     return parts
 
 
-def briefing():
-    return format_briefing(analyse())
+_cache = {"t": 0.0, "r": None}
+
+
+def briefing(max_loss=None, max_age=60):
+    """Briefing text. Reuses data fetched in the last max_age seconds, so several people asking at once
+    don't hammer the free data sources."""
+    if _cache["r"] is None or time.time() - _cache["t"] > max_age:
+        _cache["r"], _cache["t"] = analyse(), time.time()
+    return format_briefing(_cache["r"], max_loss)
 
 
 def post_webhook(url, text):
@@ -466,7 +485,8 @@ def post_webhook(url, text):
 
 
 if __name__ == "__main__":
-    txt = briefing()
+    ml = float(sys.argv[sys.argv.index("--max-loss") + 1]) if "--max-loss" in sys.argv else None
+    txt = briefing(ml)
     print(txt)
     if "--webhook" in sys.argv:
         post_webhook(sys.argv[sys.argv.index("--webhook") + 1], txt)
