@@ -43,11 +43,37 @@ python3 gold/bot.py
 
 When it prints `Logged in as ...`, type `/gold` in your server. Leave the window open: the bot only answers while it runs.
 
+**Android tablet (Termux):**
+
+1. Install **Termux from F-Droid** (f-droid.org). The Play Store version is outdated and breaks package installs.
+2. In Termux, install the tools (the build tools are needed to compile discord.py's dependencies; this takes a few minutes):
+   ```bash
+   pkg update -y && pkg upgrade -y
+   pkg install -y python git clang make libffi openssl rust binutils
+   pip install --upgrade pip wheel
+   ```
+3. Get the code and install the packages:
+   ```bash
+   git clone -b ccr-9b0d1d8d-ha75t3 https://github.com/geheeh58/website.git ~/website
+   cd ~/website
+   pip install -r gold/requirements.txt
+   ```
+4. Save the token in a private file on the tablet (once). Type `nano ~/.gold_env`, enter these two lines with your own values, then press Ctrl+O, Enter, Ctrl+X:
+   ```bash
+   export DISCORD_BOT_TOKEN="paste-your-token-here"
+   export DISCORD_GUILD_ID="your-server-id"
+   ```
+   Then lock it so other apps can't read it: `chmod 600 ~/.gold_env`
+5. Start the bot: `bash ~/website/gold/start-termux.sh`. It pulls the latest code, keeps the tablet awake, and restarts the bot if it crashes.
+6. Keep it alive: in Android **Settings → Apps → Termux → Battery**, choose **Unrestricted** (or turn off battery optimisation), keep the tablet charging, and don't swipe Termux away from recent apps.
+
+To stop it: press Ctrl+C twice in Termux, then run `termux-wake-unlock`.
+
 **Always on:** run the same commands on a small cloud server (Oracle Cloud free tier, Railway, Fly.io) or a Raspberry Pi, so it works when your PC is off.
 
 ## 3. Updates
 
-The bot runs straight from this folder. When the analysis is improved, get the new code (`git pull`, or download the folder again) and restart the bot.
+The bot runs straight from this folder. When the analysis is improved, get the new code (`git pull`, or download the folder again) and restart the bot. On Termux, `start-termux.sh` runs `git pull` each time it starts, so restarting it is enough.
 
 ## Test without Discord
 
