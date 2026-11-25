@@ -1,0 +1,75 @@
+# /gold Discord bot
+
+Type `/gold` in your Discord server and the bot replies with an XAUUSD briefing:
+
+- **Price and trend:** spot price, today's change, 1h and daily ATR, daily and 1h trend (EMA 20/50/200, RSI)
+- **Macro:** dollar index, US 10-year yield, silver, S&P 500 futures, VIX
+- **USD calendar:** high and medium-impact US events in the next 36 hours (Romania time), with a warning when high-impact data is less than 3 hours away
+- **Key levels:** previous day high/low/close, 5-day high/low, today's Asian range
+- **Order blocks and fair value gaps** (1h, unmitigated) above and below price
+- **Setups:** up to two limit-order plans at the nearest order blocks (entry, stop-loss, take-profit, R multiple, with or against the trend), and the risk per 0.01 lot checked against your max loss
+- **Headlines:** gold and macro news from the last 24 hours
+
+It only reads free market data and replies. **It cannot place trades.** The setups are rules-based zones, not advice. XAUUSD at XTB is a leveraged CFD, so practise on the demo first.
+
+## 1. Create the bot (once)
+
+1. Go to https://discord.com/developers/applications → **New Application** → name it, for example "Gold Briefing".
+2. **Bot** tab → **Reset Token** → copy the token. Keep it secret: anyone with it can run your bot. Don't paste it in chats or screenshots.
+3. **OAuth2 → URL Generator**: tick **bot** and **applications.commands**; under Bot Permissions tick **Send Messages** and **View Channels**. Open the generated link and add the bot to your server.
+4. Optional, so `/gold` appears instantly: in Discord, **Settings → Advanced → Developer Mode** on, then right-click your server → **Copy Server ID**.
+
+## 2. Run it
+
+You need Python 3.9 or newer and the code from this repository (`gold/` folder).
+
+**Windows (PowerShell):**
+```powershell
+cd path\to\WebSitE
+py -m pip install -r gold\requirements.txt
+$env:DISCORD_BOT_TOKEN = "paste-your-token-here"
+$env:DISCORD_GUILD_ID = "your-server-id"   # optional
+py gold\bot.py
+```
+
+**Mac / Linux:**
+```bash
+cd path/to/WebSitE
+python3 -m pip install -r gold/requirements.txt
+export DISCORD_BOT_TOKEN="paste-your-token-here"
+export DISCORD_GUILD_ID="your-server-id"   # optional
+python3 gold/bot.py
+```
+
+When it prints `Logged in as ...`, type `/gold` in your server. Leave the window open: the bot only answers while it runs.
+
+**Always on:** run the same commands on a small cloud server (Oracle Cloud free tier, Railway, Fly.io) or a Raspberry Pi, so it works when your PC is off.
+
+## 3. Updates
+
+The bot runs straight from this folder. When the analysis is improved, get the new code (`git pull`, or download the folder again) and restart the bot.
+
+## Test without Discord
+
+```bash
+python3 gold/analysis.py                  # print the briefing in the terminal
+python3 gold/analysis.py --webhook URL    # also post it to a Discord webhook
+```
+
+## Data sources (free, unofficial, can lag)
+
+| What | Source |
+| --- | --- |
+| Spot price | api.gold-api.com |
+| Bars (1h, daily) | Yahoo Finance gold futures GC=F, shifted to spot by the live futures-spot gap |
+| Macro | Yahoo Finance DX-Y.NYB, ^TNX, SI=F, ES=F, ^VIX |
+| Headlines | Yahoo Finance RSS for GC=F, filtered to gold and macro topics |
+| USD calendar | Forex Factory weekly feed (nfs.faireconomy.media) |
+
+Your broker's GOLD price can differ from these by a few dollars. Check levels against xStation before acting.
+
+## How the zones are found
+
+- **Bullish order block:** the last bearish 1h candle before an up-move of at least 1.5× ATR over 3 bars that breaks the prior 10-bar high. Zone = that candle's low to high. Dropped once a 1h candle closes below it; marked "tested" if price has traded back into it. Bearish order blocks mirror this.
+- **Fair value gap:** a 3-candle gap (candle 1's high below candle 3's low, or the reverse) not yet filled.
+- **Setup:** entry at the edge of the nearest order block, stop 0.25× ATR beyond it, target at the nearest liquidity (previous day or 5-day high/low, or a recent swing) that gives at least 1.5R. "With trend" means it agrees with the daily or 1h trend.
