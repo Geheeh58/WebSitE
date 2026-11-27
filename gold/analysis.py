@@ -2,8 +2,9 @@
 
 Standard-library Python only. Data is free and unofficial:
   - spot price: api.gold-api.com (XAU)
-  - bars: Yahoo Finance gold futures GC=F (1h and daily), shifted to spot by the
-    live futures-spot gap so every level reads in XAUUSD terms
+  - bars: Yahoo Finance gold futures GC=F on 1D, 4H (built from 1h), 15m and 5m,
+    shifted to spot by the live futures-spot gap so every level reads in XAUUSD terms
+  - method: 1D + 4H give the bias, 15m gives the zones, 5m gives the entry trigger
   - macro: Yahoo DX-Y.NYB (dollar index), ^TNX (US 10y yield), SI=F (silver),
     ES=F (S&P 500 futures), ^VIX
   - headlines: Yahoo Finance RSS for GC=F
@@ -29,9 +30,9 @@ NY = ZoneInfo("America/New_York")
 UTC = dt.timezone.utc
 
 # Contract size: most CFD brokers (XTB GOLD included) use 100 oz per 1.00 lot, so
-# 0.01 lot = 1 oz and a $1 move = $1 per 0.01 lot. Check your broker's spec.
+# 0.01 lot = 1 oz ($1 per $1 move) and 0.001 lot = 0.1 oz. Check your broker's spec and minimum.
 OZ_PER_LOT = 100.0
-MIN_LOT = 0.01
+LOT_STEP = 0.001
 
 
 # ---------------------------------------------------------------- data
@@ -89,7 +90,8 @@ RELEVANT = ("gold", "bullion", "xau", "precious", "fed", "federal reserve", "pow
             "dollar", "treasury", "yield", "rate", "jobs", "payroll", "gdp", "safe haven", "safe-haven", "central bank")
 NOISE = ("drill", "drilling", "acquire", "acquisition", "mining corp", "exploration", "royalt", "convertible",
          "resources inc", "mineração", "assay", "high-grade", "strikes", "guidance", "bargain", "(tsx", "(asx",
-         "(nyse", "(nasdaq", "tsx:", "asx:")
+         "(nyse", "(nasdaq", "tsx:", "asx:", "project", "ventures", "mining", "miner", "metals ltd", "interest in",
+         "expansion", "roundtable", "copper", "gold-rich", "deposit", "ounces", "gold mine", "mou ", "mine revival")
 
 
 def headlines(hours=24, limit=6):
@@ -244,91 +246,121 @@ def fvgs(b):
 
 # ---------------------------------------------------------------- analysis
 
+TFS = ("1D", "4H", "15m", "5m")
+
+
+def resample(b, hours=4):
+    """Aggregate 1h bars into N-hour bars aligned to UTC (00, 04, 08, ...)."""
+    out, cur, key = [], None, None
+    for x in b:
+        k = x["t"].replace(minute=0, second=0, microsecond=0, hour=x["t"].hour // hours * hours)
+        if k != key:
+            if cur:
+                out.append(cur)
+            key, cur = k, {"t": k, "o": x["o"], "h": x["h"], "l": x["l"], "c": x["c"], "v": x["v"]}
+        else:
+            cur["h"], cur["l"], cur["c"], cur["v"] = max(cur["h"], x["h"]), min(cur["l"], x["l"]), x["c"], cur["v"] + x["v"]
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _trend(p, e20, e50):
+    if p > e20 > e50:
+        return "bullish"
+    if p < e20 < e50:
+        return "bearish"
+    return "mixed"
+
+
+def tf_summary(b, px_fut):
+    """Trend, momentum, volatility and nearest zones for one timeframe (futures prices)."""
+    c = [x["c"] for x in b]
+    a = atr(b)
+    e20, e50 = ema(c, 20)[-1], ema(c, 50)[-1]
+    obs = order_blocks(b, a)
+    gaps = fvgs(b)
+    bear = sorted([o for o in obs if o["type"] == "bear" and o["lo"] > px_fut], key=lambda o: o["lo"])
+    bull = sorted([o for o in obs if o["type"] == "bull" and o["hi"] < px_fut], key=lambda o: -o["hi"])
+    gbear = sorted([g for g in gaps if g["type"] == "bear" and g["lo"] > px_fut], key=lambda g: g["lo"])
+    gbull = sorted([g for g in gaps if g["type"] == "bull" and g["hi"] < px_fut], key=lambda g: -g["hi"])
+    hi, lo = swings(b)
+    return {"trend": _trend(px_fut, e20, e50), "rsi": rsi(c), "atr": a, "e20": e20, "e50": e50,
+            "bear": bear[:2], "bull": bull[:2], "gbear": gbear[:1], "gbull": gbull[:1],
+            "swing_hi": [b[i]["h"] for i in hi[-8:]], "swing_lo": [b[i]["l"] for i in lo[-8:]],
+            "last": b[-1]}
+
+
+def _setup(side, tf, ob, a_entry, targets, bias, m5):
+    """One setup at an order block. Entry at the zone edge, stop 0.25 ATR beyond it,
+    target = nearest liquidity giving at least 2R."""
+    if side == "SHORT":
+        entry, stop = ob["lo"], ob["hi"] + 0.25 * a_entry
+        tgt = next((v for v in sorted(targets, reverse=True) if v < entry and entry - v >= 2 * (stop - entry)), None)
+        with_bias = bias == "bearish"
+        m5_ok = m5["trend"] == "bearish"
+    else:
+        entry, stop = ob["hi"], ob["lo"] - 0.25 * a_entry
+        tgt = next((v for v in sorted(targets) if v > entry and v - entry >= 2 * (entry - stop)), None)
+        with_bias = bias == "bullish"
+        m5_ok = m5["trend"] == "bullish"
+    if tgt is None:
+        return None
+    return {"side": side, "tf": tf, "entry": entry, "stop": stop, "tgt": tgt, "ob": ob,
+            "rr": abs(tgt - entry) / abs(entry - stop), "with_bias": with_bias, "m5_ok": m5_ok}
+
+
 def analyse():
-    h1, m1 = bars("GC=F", "1mo", "1h")
     d1, _ = bars("GC=F", "1y", "1d")
-    fut = m1.get("regularMarketPrice") or h1[-1]["c"]
+    h1, _ = bars("GC=F", "3mo", "1h")
+    m15, _ = bars("GC=F", "1mo", "15m")
+    m5, meta5 = bars("GC=F", "5d", "5m")
+    fut = meta5.get("regularMarketPrice") or m5[-1]["c"]
     sp, sp_time = spot()
     shift = (sp - fut) if sp else 0.0
     px = sp if sp else fut
 
-    def S(v):  # futures -> spot
-        return v + shift
+    h4 = resample(h1, 4)
+    tf = {"1D": tf_summary(d1, fut), "4H": tf_summary(h4, fut), "15m": tf_summary(m15, fut), "5m": tf_summary(m5, fut)}
+    tf["1D"]["e200"] = ema([x["c"] for x in d1], 200)[-1]
 
-    a1 = atr(h1)
-    ad = atr(d1)
-    c1 = [x["c"] for x in h1]
-    cd = [x["c"] for x in d1]
-    e20h, e50h = ema(c1, 20)[-1], ema(c1, 50)[-1]
-    e20d, e50d, e200d = ema(cd, 20)[-1], ema(cd, 50)[-1], ema(cd, 200)[-1]
-    r1, rd = rsi(c1), rsi(cd)
+    # Higher-timeframe bias: 1D and 4H must agree
+    t1, t4 = tf["1D"]["trend"], tf["4H"]["trend"]
+    bias = t1 if t1 == t4 and t1 != "mixed" else "mixed"
 
-    def bias_of(p, a, b_):
-        if p > a > b_:
-            return "bullish"
-        if p < a < b_:
-            return "bearish"
-        return "mixed"
-
-    bias_d = bias_of(fut, e20d, e50d)
-    bias_h = bias_of(fut, e20h, e50h)
-
-    # day levels (by New York trading date of the daily bars)
+    # Day levels (New York trading date)
     today_ny = dt.datetime.now(NY).date()
     done = [x for x in d1 if x["t"].astimezone(NY).date() < today_ny] or d1[:-1]
     pd = done[-1]
     wk = done[-5:]
-    pdh, pdl, pdc = pd["h"], pd["l"], pd["c"]
-    wkh, wkl = max(x["h"] for x in wk), min(x["l"] for x in wk)
-    # Asian session today: 00:00-07:00 UTC
+    lv = {"pdh": pd["h"], "pdl": pd["l"], "pdc": pd["c"],
+          "wkh": max(x["h"] for x in wk), "wkl": min(x["l"] for x in wk)}
     now = dt.datetime.now(UTC)
-    asia = [x for x in h1 if x["t"].date() == now.date() and x["t"].hour < 7]
-    asia_hl = (max(x["h"] for x in asia), min(x["l"] for x in asia)) if asia else None
-    day_chg = (fut - pdc) / pdc * 100
+    asia = [x for x in m15 if x["t"].date() == now.date() and x["t"].hour < 7]
+    lv["asia"] = (max(x["h"] for x in asia), min(x["l"] for x in asia)) if asia else None
+    day_chg = (fut - pd["c"]) / pd["c"] * 100
 
-    hi_idx, lo_idx = swings(h1)
-    swing_hi = [h1[i]["h"] for i in hi_idx[-6:]]
-    swing_lo = [h1[i]["l"] for i in lo_idx[-6:]]
+    # Liquidity targets: day/week levels, 4H and 15m swings, opposite 4H zones
+    above = [lv["pdh"], lv["wkh"]] + tf["4H"]["swing_hi"] + tf["15m"]["swing_hi"] + [o["lo"] for o in tf["4H"]["bear"]]
+    below = [lv["pdl"], lv["wkl"]] + tf["4H"]["swing_lo"] + tf["15m"]["swing_lo"] + [o["hi"] for o in tf["4H"]["bull"]]
 
-    obs = order_blocks(h1, a1)
-    gaps = fvgs(h1)
-    bull_obs = sorted([o for o in obs if o["type"] == "bull" and o["hi"] < fut], key=lambda o: -o["hi"])[:2]
-    bear_obs = sorted([o for o in obs if o["type"] == "bear" and o["lo"] > fut], key=lambda o: o["lo"])[:2]
-    bull_gap = sorted([g for g in gaps if g["type"] == "bull" and g["hi"] < fut], key=lambda g: -g["hi"])[:1]
-    bear_gap = sorted([g for g in gaps if g["type"] == "bear" and g["lo"] > fut], key=lambda g: g["lo"])[:1]
-
-    liq_above = sorted([v for v in [pdh, wkh] + swing_hi if v > fut])
-    liq_below = sorted([v for v in [pdl, wkl] + swing_lo if v < fut], reverse=True)
-
+    # Setups: entry zones on 15m (fallback 4H), confirmation on 5m
     setups = []
-    if bull_obs:
-        ob = bull_obs[0]
-        entry, stop = ob["hi"], ob["lo"] - 0.25 * a1
-        tgt = next((v for v in liq_above if v - entry >= 1.5 * (entry - stop)), None)
-        if tgt:
-            setups.append(("LONG", entry, stop, tgt, ob, bias_d == "bullish" or bias_h == "bullish"))
-    if bear_obs:
-        ob = bear_obs[0]
-        entry, stop = ob["lo"], ob["hi"] + 0.25 * a1
-        tgt = next((v for v in reversed(sorted(liq_below)) if entry - v >= 1.5 * (stop - entry)), None)
-        if tgt is None:
-            tgt = next((v for v in liq_below if entry - v >= 1.5 * (stop - entry)), None)
-        if tgt:
-            setups.append(("SHORT", entry, stop, tgt, ob, bias_d == "bearish" or bias_h == "bearish"))
-    setups.sort(key=lambda s: not s[5])  # with-trend first
+    for side, key, targets in (("SHORT", "bear", below), ("LONG", "bull", above)):
+        for tfn in ("15m", "4H"):
+            zones = tf[tfn][key]
+            if zones and abs(fut - (zones[0]["lo"] if side == "SHORT" else zones[0]["hi"])) <= 3 * tf["4H"]["atr"]:
+                s = _setup(side, tfn, zones[0], tf[tfn]["atr"], targets, bias, tf["5m"])
+                if s:
+                    setups.append(s)
+                    break
+    setups.sort(key=lambda s: (not s["with_bias"], abs(fut - s["entry"])))
 
-    return {
-        "now": now, "px": px, "fut": fut, "shift": shift, "spot_ok": sp is not None, "spot_time": sp_time,
-        "S": S, "a1": a1, "ad": ad, "day_chg": day_chg,
-        "e20h": e20h, "e50h": e50h, "e20d": e20d, "e50d": e50d, "e200d": e200d, "r1": r1, "rd": rd,
-        "bias_d": bias_d, "bias_h": bias_h,
-        "pdh": pdh, "pdl": pdl, "pdc": pdc, "wkh": wkh, "wkl": wkl, "asia": asia_hl,
-        "bull_obs": bull_obs, "bear_obs": bear_obs, "bull_gap": bull_gap, "bear_gap": bear_gap,
-        "liq_above": liq_above[:2], "liq_below": liq_below[:2], "setups": setups[:2],
-        "macro": {k: quote_change(s) for k, s in
-                  [("DXY", "DX-Y.NYB"), ("US10Y", "^TNX"), ("Silver", "SI=F"), ("S&P fut", "ES=F"), ("VIX", "^VIX")]},
-        "news": headlines(), "cal": calendar(),
-    }
+    return {"now": now, "px": px, "fut": fut, "shift": shift, "spot_ok": sp is not None, "spot_time": sp_time,
+            "tf": tf, "bias": bias, "lv": lv, "day_chg": day_chg, "setups": setups[:2],
+            "macro": {k: quote_change(s) for k, s in
+                      [("DXY", "DX-Y.NYB"), ("US10Y", "^TNX"), ("Silver", "SI=F"), ("S&P fut", "ES=F"), ("VIX", "^VIX")]},
+            "news": headlines(), "cal": calendar()}
 
 
 # ---------------------------------------------------------------- formatting
@@ -342,127 +374,113 @@ def _ro(t):
 
 
 def size_lots(max_loss, stop_dist):
-    """Largest lot size (in MIN_LOT steps) whose loss at the stop fits max_loss. 0 if even MIN_LOT does not."""
-    per_min_lot = stop_dist * OZ_PER_LOT * MIN_LOT
-    steps = math.floor(max_loss / per_min_lot + 1e-9) if per_min_lot > 0 else 0
-    return round(steps * MIN_LOT, 2), per_min_lot
+    """Largest lot size (in LOT_STEP steps) whose loss at the stop fits max_loss."""
+    per_step = stop_dist * OZ_PER_LOT * LOT_STEP
+    steps = math.floor(max_loss / per_step + 1e-9) if per_step > 0 else 0
+    return round(steps * LOT_STEP, 3), per_step
+
+
+def _zone(o, S):
+    return "%s–%s" % (_p(S(o["lo"])), _p(S(o["hi"])))
 
 
 def format_briefing(r, max_loss=None):
-    S = r["S"]
-    lines = []
-    lines.append("**🥇 GOLD (XAUUSD) briefing, %s Romania**" % r["now"].astimezone(RO).strftime("%a %d %b %H:%M"))
-    src = "spot" if r["spot_ok"] else "futures (spot unavailable)"
-    lines.append("Price **$%s** (%s) · today %+.2f%% vs prior close · 1h ATR $%.1f · daily ATR $%.1f"
-                 % (_p(r["px"]), src, r["day_chg"], r["a1"], r["ad"]))
-    lines.append("Trend: daily **%s** (EMA20 %s / EMA50 %s / EMA200 %s, RSI %.0f) · 1h **%s** (RSI %.0f)"
-                 % (r["bias_d"], _p(S(r["e20d"])), _p(S(r["e50d"])), _p(S(r["e200d"])), r["rd"] or 0,
-                    r["bias_h"], r["r1"] or 0))
+    S = lambda v: v + r["shift"]  # futures -> spot
+    tf, lv = r["tf"], r["lv"]
+    L = []
+    L.append("**🥇 GOLD (XAUUSD), %s Romania**" % r["now"].astimezone(RO).strftime("%a %d %b %H:%M"))
+    L.append("Price **$%s** (%s) · %+.2f%% vs prior close · bias (1D+4H): **%s**"
+             % (_p(r["px"]), "spot" if r["spot_ok"] else "futures", r["day_chg"], r["bias"].upper()))
 
-    # macro
+    # Multi-timeframe table
+    L.append("```")
+    L.append("TF   Trend    RSI  ATR    Resistance above   Support below")
+    for k in TFS:
+        t = tf[k]
+        res = _zone(t["bear"][0], S) if t["bear"] else (("gap " + _zone(t["gbear"][0], S)) if t["gbear"] else "-")
+        sup = _zone(t["bull"][0], S) if t["bull"] else (("gap " + _zone(t["gbull"][0], S)) if t["gbull"] else "-")
+        L.append("%-4s %-8s %3.0f  %-6.1f %-18s %s" % (k, t["trend"], t["rsi"] or 0, t["atr"], res, sup))
+    L.append("```")
+    L.append("_1D/4H = direction, 15m = zones, 5m = entry timing. Zones are unmitigated order blocks (or gaps)._")
+
+    # Levels
+    lvl = ["PDH %s" % _p(S(lv["pdh"])), "PDL %s" % _p(S(lv["pdl"])), "5-day H/L %s / %s" % (_p(S(lv["wkh"])), _p(S(lv["wkl"]))),
+           "1D EMA200 %s" % _p(S(tf["1D"]["e200"]))]
+    if lv["asia"]:
+        lvl.append("Asia %s–%s" % (_p(S(lv["asia"][1])), _p(S(lv["asia"][0]))))
+    L.append("**Levels:** " + " · ".join(lvl))
+
+    # Setups
+    L.append("")
+    if not r["setups"]:
+        L.append("**Setups:** none meet the rules (no 15m/4H zone within reach with a 2R+ target). Waiting is a position.")
+    else:
+        L.append("**Setups (rules-based, not advice):**")
+        for s in r["setups"]:
+            risk = abs(s["entry"] - s["stop"])
+            lots, per_step = size_lots(max_loss or 0, risk)
+            grade = ("✅ with 1D+4H bias" if s["with_bias"] else "⚠️ against/without 1D+4H bias") + \
+                    (" · 5m aligned" if s["m5_ok"] else " · 5m not aligned yet")
+            L.append("**%s %s** at %s · SL %s · TP %s · %.1fR"
+                     % ("🔴" if s["side"] == "SHORT" else "🟢", s["side"], _p(S(s["entry"])), _p(S(s["stop"])), _p(S(s["tgt"])), s["rr"]))
+            L.append("   %s zone %s · %s" % (s["tf"], _zone(s["ob"], S), grade))
+            trig = "below" if s["side"] == "SHORT" else "above"
+            L.append("   Trigger: price tags the zone, then a **5m candle closes back %s %s**." % (trig, _p(S(s["entry"]))))
+            sz = "   Risk $%.2f per %.3f lot ($%.2f per 0.01)" % (per_step, LOT_STEP, per_step * 0.01 / LOT_STEP)
+            if max_loss:
+                sz += (" → $%g max loss: **%.3f lot** (loss at SL $%.2f)" % (max_loss, lots, lots / LOT_STEP * per_step)
+                       if lots >= LOT_STEP else " → doesn't fit $%g even at %.3f lot: skip" % (max_loss, LOT_STEP))
+            L.append(sz)
+
+    # Macro + calendar
+    L.append("")
     m = r["macro"]
     parts = []
     for k in ("DXY", "US10Y", "Silver", "S&P fut", "VIX"):
         last, chg = m[k]
         if last is not None:
             parts.append("%s %s (%+.2f%%)" % (k, ("%.3f" % last) if k == "US10Y" else ("%.2f" % last), chg))
-    lines.append("")
-    lines.append("**Macro:** " + " · ".join(parts))
-    dxy = m["DXY"][1]
-    if dxy is not None:
-        lines.append("_Gold usually moves against the dollar and real yields: DXY %s today._"
-                     % ("up, a headwind" if dxy > 0.1 else "down, a tailwind" if dxy < -0.1 else "flat"))
-
-    # calendar
-    lines.append("")
+    L.append("**Macro:** " + " · ".join(parts))
     cal = r["cal"]
     if cal is None:
-        lines.append("**Calendar:** unavailable right now.")
+        L.append("**USD events:** unavailable.")
     elif not cal:
-        lines.append("**Calendar:** no USD high/medium-impact events in the next 36h.")
+        L.append("**USD events:** none high/medium in the next 36h.")
     else:
-        lines.append("**USD events (next 36h, Romania time):**")
-        for when, imp, title, fc, prev in cal[:6]:
-            tag = "🔴" if imp == "High" else "🟠"
-            extra = (" (f %s, p %s)" % (fc, prev)) if fc or prev else ""
-            past = " ✓ out" if when < r["now"] else ""
-            lines.append("%s %s %s%s%s" % (tag, _ro(when), title, extra, past))
-        if any(imp == "High" and when > r["now"] and when - r["now"] < dt.timedelta(hours=3) for when, imp, *_ in cal):
-            lines.append("⚠️ **High-impact USD data within 3h: avoid new entries 30 min before and after.**")
+        L.append("**USD events:** " + " · ".join("%s %s %s" % ("🔴" if imp == "High" else "🟠", _ro(w), t)
+                                                 for w, imp, t, fc, pv in cal[:4]))
+        if any(imp == "High" and w > r["now"] and w - r["now"] < dt.timedelta(hours=3) for w, imp, *_ in cal):
+            L.append("⚠️ **High-impact USD data within 3h: no new entries 30 min either side.**")
 
-    # levels
-    lines.append("")
-    lines.append("**Key levels (spot):**")
-    lvl = ["PDH %s" % _p(S(r["pdh"])), "PDL %s" % _p(S(r["pdl"])), "PDC %s" % _p(S(r["pdc"])),
-           "5-day high %s" % _p(S(r["wkh"])), "5-day low %s" % _p(S(r["wkl"]))]
-    if r["asia"]:
-        lvl.append("Asia range %s–%s" % (_p(S(r["asia"][1])), _p(S(r["asia"][0]))))
-    lines.append(" · ".join(lvl))
-
-    # zones
-    lines.append("")
-    lines.append("**Order blocks & gaps (1h, unmitigated):**")
-    zl = []
-    for o in r["bear_obs"]:
-        zl.append("🟥 Bearish OB %s–%s%s" % (_p(S(o["lo"])), _p(S(o["hi"])), " (tested)" if o["tested"] else ""))
-    for g in r["bear_gap"]:
-        zl.append("▫️ Bearish FVG %s–%s" % (_p(S(g["lo"])), _p(S(g["hi"]))))
-    zl.append("➡️ price %s" % _p(r["px"]))
-    for g in r["bull_gap"]:
-        zl.append("▫️ Bullish FVG %s–%s" % (_p(S(g["lo"])), _p(S(g["hi"]))))
-    for o in r["bull_obs"]:
-        zl.append("🟩 Bullish OB %s–%s%s" % (_p(S(o["lo"])), _p(S(o["hi"])), " (tested)" if o["tested"] else ""))
-    lines += zl
-
-    # setups
-    lines.append("")
-    if not r["setups"]:
-        lines.append("**Setups:** none meet the rules right now (no unmitigated OB with a 1.5R+ target). Waiting is a position.")
-    else:
-        lines.append("**Setups (limit orders at the zone; rules-based, not advice):**")
-        for side, entry, stop, tgt, ob, with_trend in r["setups"]:
-            risk = abs(entry - stop)
-            rr = abs(tgt - entry) / risk
-            dist = abs(r["px"] - S(entry))
-            lots, per_min_lot = size_lots(max_loss or 0, risk)
-            lines.append("**%s %s** at %s · SL %s · TP %s · %.1fR · %s"
-                         % ("🟢" if side == "LONG" else "🔴", side, _p(S(entry)), _p(S(stop)), _p(S(tgt)), rr,
-                            "with trend" if with_trend else "counter-trend (lower quality)"))
-            sizing = "Risk $%.2f per %.2f lot" % (per_min_lot, MIN_LOT)
-            if max_loss:
-                sizing += (" → for a $%g max loss: **%.2f lot** (loss at SL $%.2f)" % (max_loss, lots, lots / MIN_LOT * per_min_lot)
-                           if lots >= MIN_LOT else " → doesn't fit a $%g max loss even at %.2f lot: skip" % (max_loss, MIN_LOT))
-            lines.append("   Zone: %s OB %s–%s, %.1f ATR away. %s"
-                         % (ob["type"], _p(S(ob["lo"])), _p(S(ob["hi"])), dist / r["a1"], sizing))
-        lines.append("_Only take a setup if price reaches the zone and reacts; cancel it if price closes through the zone first._")
-
-    # news
-    lines.append("")
+    # News
     if r["news"]:
-        lines.append("**Headlines (Yahoo, last 24h; leads, not facts):**")
-        for when, title, link in r["news"][:5]:
-            lines.append("• %s %s" % (_ro(when) if when else "", title))
-    else:
-        lines.append("**Headlines:** none in the last 24h (or feed unavailable).")
+        L.append("**Headlines (leads, not facts):**")
+        for when, title, link in r["news"][:4]:
+            L.append("• %s %s" % (_ro(when) if when else "", title))
 
-    lines.append("")
     if not max_loss:
-        lines.append("_Tip: `/gold max_loss:25` sizes each setup to your own max loss in USD._")
-    lines.append("_Levels from GC=F futures shifted by %+.2f to spot; your broker's price can differ by a few dollars. "
-                 "Sizing assumes 100 oz per lot (0.01 lot = 1 oz); check your broker. Gold CFDs are leveraged: "
-                 "practise on a demo first. Nothing was placed. Not financial advice._" % r["shift"])
-    return "\n".join(lines)
+        L.append("_Tip: `/gold max_loss:5` sizes each setup to your own max loss in USD._")
+    L.append("_Levels: GC=F futures shifted %+.2f to spot; broker prices can differ by a few dollars. Sizing: 100 oz per lot, "
+             "%.3f-lot steps (check your broker's minimum). Gold CFDs are leveraged: practise on a demo. "
+             "Nothing was placed. Not financial advice._" % (r["shift"], LOT_STEP))
+    return "\n".join(L)
+
 
 
 def chunks(text, limit=1900):
-    parts = []
-    t = text.strip()
-    while t:
-        cut = t[:limit]
-        if len(t) > limit and "\n" in cut:
-            cut = cut[:cut.rfind("\n")]
-        parts.append(cut)
-        t = t[len(cut):].lstrip("\n")
+    """Split for Discord's 2,000-character limit at line breaks, closing and reopening
+    any ``` code block that a split would cut in half."""
+    parts, cur, in_code = [], "", False
+    for line in text.strip().split("\n"):
+        extra = ("\n```" if in_code else "")
+        if cur and len(cur) + len(line) + 1 + len(extra) > limit:
+            parts.append(cur + extra)
+            cur = "```" if in_code else ""
+        cur = (cur + "\n" + line) if cur else line
+        if line.strip().startswith("```"):
+            in_code = not in_code
+    if cur:
+        parts.append(cur)
     return parts
 
 

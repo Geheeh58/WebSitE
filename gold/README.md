@@ -2,16 +2,15 @@
 
 Type `/gold` in your Discord server and the bot replies with an XAUUSD briefing:
 
-- **Price and trend:** spot price, today's change, 1h and daily ATR, daily and 1h trend (EMA 20/50/200, RSI)
+- **Multi-timeframe table (1D, 4H, 15m, 5m):** trend (EMA 20/50), RSI, ATR, and the nearest resistance and support zone on each. 1D + 4H set the bias, 15m gives the zones, 5m gives the entry trigger
 - **Macro:** dollar index, US 10-year yield, silver, S&P 500 futures, VIX
 - **USD calendar:** high and medium-impact US events in the next 36 hours (Romania time), with a warning when high-impact data is less than 3 hours away
 - **Key levels:** previous day high/low/close, 5-day high/low, today's Asian range
-- **Order blocks and fair value gaps** (1h, unmitigated) above and below price
-- **Setups:** up to two limit-order plans at the nearest order blocks (entry, stop-loss, take-profit, R multiple, with or against the trend) and the risk per 0.01 lot
-- **Personal sizing (optional):** `/gold max_loss:25` adds the lot size that fits a $25 loss at the stop for each setup, or says to skip it if even 0.01 lot is too much. Without it, the briefing has no personal numbers, so it suits a shared server
+- **Setups:** up to two plans at the nearest 15m (or 4H) zones: entry, stop-loss, take-profit (2R or more), whether they agree with the 1D+4H bias and the 5m trend, a 5m-candle entry trigger, and the risk per 0.001 lot
+- **Personal sizing (optional):** `/gold max_loss:25` adds the lot size (in 0.001-lot steps) that fits a $25 loss at the stop for each setup, or says to skip it if even 0.001 lot is too much. Without it, the briefing has no personal numbers, so it suits a shared server
 - **Headlines:** gold and macro news from the last 24 hours
 
-It only reads free market data and replies. **It cannot place trades.** The setups are rules-based zones, not advice. Gold CFDs are leveraged, so practise on a demo first. Sizing assumes 100 oz per 1.00 lot (0.01 lot = 1 oz), which is common (XTB's GOLD included); check your broker.
+It only reads free market data and replies. **It cannot place trades.** The setups are rules-based zones, not advice. Gold CFDs are leveraged, so practise on a demo first. Sizing assumes 100 oz per 1.00 lot (0.01 lot = 1 oz, 0.001 lot = 0.1 oz) in 0.001-lot steps; check your broker's contract size and minimum volume.
 
 Several people can use it at once: briefings asked for within 60 seconds of each other reuse the same data.
 
@@ -99,6 +98,9 @@ Your broker's GOLD price can differ from these by a few dollars. Check levels ag
 
 ## How the zones are found
 
-- **Bullish order block:** the last bearish 1h candle before an up-move of at least 1.5× ATR over 3 bars that breaks the prior 10-bar high. Zone = that candle's low to high. Dropped once a 1h candle closes below it; marked "tested" if price has traded back into it. Bearish order blocks mirror this.
-- **Fair value gap:** a 3-candle gap (candle 1's high below candle 3's low, or the reverse) not yet filled.
-- **Setup:** entry at the edge of the nearest order block, stop 0.25× ATR beyond it, target at the nearest liquidity (previous day or 5-day high/low, or a recent swing) that gives at least 1.5R. "With trend" means it agrees with the daily or 1h trend.
+- **Timeframes:** 1D (daily bars), 4H (built from 1-hour bars, aligned to 00/04/08/12/16/20 UTC), 15m and 5m, all from GC=F futures shifted to spot.
+- **Trend per timeframe:** bullish if price > EMA20 > EMA50, bearish if price < EMA20 < EMA50, otherwise mixed. **Bias** is the 1D trend when the 4H agrees, otherwise "mixed".
+- **Order block:** the last opposite-colour candle before a move of at least 1.5× ATR over 3 bars that breaks the prior 10-bar high (bullish) or low (bearish). Dropped once a candle closes through it.
+- **Fair value gap:** a 3-candle gap not yet filled. Shown when no order block is nearby.
+- **Setup:** entry at the edge of the nearest 15m zone (or 4H if no 15m zone is within reach), stop 0.25× ATR beyond it, target at the nearest liquidity (previous day or 5-day high/low, 4H/15m swings, opposite 4H zone) giving at least 2R. Graded by agreement with the 1D+4H bias and the 5m trend.
+- **Trigger:** wait for price to tag the zone, then a 5m candle to close back on the trade's side of the entry.
