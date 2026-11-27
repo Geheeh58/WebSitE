@@ -163,12 +163,15 @@ def brief_embeds(r, text, model, color):
         cur = (cur + "\n" + para) if cur else para
     if cur:
         parts.append(cur)
-    title = "Research brief · %s" % ("US market" if r["mode"] == "overview" else r["key"])
+    subject = "US market" if r["mode"] == "overview" else r["key"]
+    title = ("Research brief · %s" if model else "Automated read · %s") % subject
+    by = ("AI analysis by %s with web search + the data above" % model) if model else \
+         "Rules-based read of the data above (no AI, no invented causes)"
     out = []
     for i, p in enumerate(parts):
         e = discord.Embed(title=title + (" (cont.)" if i else ""), description=_cut(p, 4096), color=color, timestamp=r["fetched"])
         if i == len(parts) - 1:
-            e.set_footer(text=_cut("AI analysis by %s with web search + the data above · %s" % (model, M.DISCLAIMER), 2048))
+            e.set_footer(text=_cut("%s · %s" % (by, M.DISCLAIMER), 2048))
         out.append(e)
     return out
 

@@ -1,0 +1,3 @@
+# Optional: only needed for the paid Claude-written brief in /market (set ANTHROPIC_API_KEY).
+# The free rules-based read works without it.
+anthropic>=2.14,<3

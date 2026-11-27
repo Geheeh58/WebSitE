@@ -439,6 +439,137 @@ def ai_brief(r, client=None, max_continuations=3):
     return text, resp.model
 
 
+# ---------------------------------------------------------------- rules-based brief (free, no AI)
+
+DEFENSIVE = ("XLP", "XLU", "XLV", "XLRE")
+CYCLICAL = ("XLK", "XLY", "XLF", "XLI", "XLB", "XLE", "XLC")
+
+
+def _p2(v):
+    return "%.2f" % v
+
+
+def _trend_lines(name, price, ma50, ma200, rsi14, r1m, r3m, hi52=None):
+    out = []
+    if ma50 and ma200:
+        pos = ("above both" if price >= ma50 and price >= ma200 else "below both" if price < ma50 and price < ma200
+               else "between")
+        out.append("• Price %s is **%s** the 50-day (%s) and 200-day (%s) averages." % (_p2(price), pos, _p2(ma50), _p2(ma200)))
+        out.append("• The 50-day is %s the 200-day: the longer-term trend structure is **%s**." % (
+            "above" if ma50 >= ma200 else "below", "up" if ma50 >= ma200 else "down"))
+    elif ma50:
+        out.append("• Price is %s the 50-day average (%s); not enough history for the 200-day." % ("above" if price >= ma50 else "below", _p2(ma50)))
+    if rsi14 is not None:
+        zone = "overbought (≥70)" if rsi14 >= 70 else "oversold (≤30)" if rsi14 <= 30 else "weak side of neutral" if rsi14 < 45 else "strong side of neutral" if rsi14 > 55 else "neutral"
+        out.append("• RSI(14) %.0f: %s." % (rsi14, zone))
+    if r1m is not None and r3m is not None:
+        out.append("• Momentum: %+.1f%% over 1 month, %+.1f%% over 3 months (%s)." % (
+            r1m, r3m, "both rising" if r1m > 0 and r3m > 0 else "both falling" if r1m < 0 and r3m < 0 else "mixed"))
+    if hi52:
+        out.append("• %.1f%% below its 52-week high (%s)." % ((1 - price / hi52) * 100, _p2(hi52)))
+    return out
+
+
+def _risk_lines(r, extra=()):
+    out = list(extra)
+    m = r.get("macro") or {}
+    if m.get("VIX"):
+        v, ch = m["VIX"]
+        out.append("• VIX %.1f (%+.1f): %s." % (v, ch, "calm conditions" if v < 16 else "elevated, expect bigger daily swings" if v < 25 else "stressed market, wide swings likely"))
+    if m.get("US10Y"):
+        y, ch = m["US10Y"]
+        if abs(ch) >= 0.05:
+            out.append("• US 10-year yield %s %.2f pts to %.2f%%: a big yield move can pressure rate-sensitive and growth stocks." % ("up" if ch > 0 else "down", abs(ch), y))
+    ev = m.get("events")
+    if ev:
+        out.append("• This week (USD high-impact): " + "; ".join("%s <t:%d:f>" % (t, int(w.timestamp())) for w, t, f, p in ev[:4]) + ".")
+    elif ev == []:
+        out.append("• No USD high-impact data left this week.")
+    return out or ["• No macro data available."]
+
+
+def _cases(name, price, ma50, ma200, hi52=None, lo52=None):
+    """Conditional bull/bear lines from where price sits relative to its 50/200-day averages."""
+    lo, hi = sorted([ma50, ma200])
+    nxt_hi = (" Next reference: the 52-week high %s." % _p2(hi52)) if hi52 else ""
+    nxt_lo = (" Next reference: the 52-week low %s." % _p2(lo52)) if lo52 else ""
+    if price < lo:
+        return ["• Bull: if %s reclaims %s and then %s, the trend structure turns back up." % (name, _p2(lo), _p2(hi)),
+                "• Bear: if it keeps closing below %s, the downtrend extends.%s" % (_p2(lo), nxt_lo)]
+    if price < hi:
+        return ["• Bull: if %s holds %s and climbs back over %s, the uptrend structure is restored." % (name, _p2(lo), _p2(hi)),
+                "• Bear: if it closes below %s, the trend weakens further.%s" % (_p2(lo), nxt_lo)]
+    return ["• Bull: if %s stays above %s, the uptrend remains intact.%s" % (name, _p2(hi), nxt_hi),
+            "• Bear: if it closes back below %s, momentum fades; below %s the trend breaks." % (_p2(hi), _p2(lo))]
+
+
+def rules_brief(r):
+    """A factual read of the gathered data with fixed rules. No AI, no invented causes."""
+    news = r.get("news") or []
+    L = []
+    if r["mode"] == "overview":
+        rows = [x for x in r["data"]["rows"] if not x.get("error")]
+        spy = r["data"]["spy"]
+        sect = sorted([x for x in rows if x["ticker"] in SECTORS], key=lambda x: -(x.get("rs1m") or -999))
+        L.append("**What's moving**")
+        if spy:
+            up = sum(1 for x in sect if x["chg_pct"] > 0)
+            L.append("• SPY %+.2f%% today; %d of %d sectors up." % (spy["chg_pct"], up, len(sect)))
+            day = sorted(sect, key=lambda x: -x["chg_pct"])
+            if day:
+                L.append("• Best today: %s %+.2f%% · worst: %s %+.2f%%." % (day[0]["ticker"], day[0]["chg_pct"], day[-1]["ticker"], day[-1]["chg_pct"]))
+        for h in news[:3]:
+            L.append("• Headline: %s" % h["title"])
+        if news:
+            L.append("_Headlines are context, not confirmed causes._")
+        L.append("\n**Trend & momentum (SPY)**")
+        if spy:
+            L += _trend_lines("SPY", spy["price"], spy["ma50"], spy["ma200"], spy["rsi"], spy["r1m"], spy["r3m"])
+        L.append("\n**Sector rotation**")
+        if sect:
+            L.append("• 1M leaders vs SPY: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs1m"]) for x in sect[:3]) + ".")
+            L.append("• 1M laggards vs SPY: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs1m"]) for x in sect[-3:][::-1]) + ".")
+            d = [x["rs1m"] for x in sect if x["ticker"] in DEFENSIVE]
+            c = [x["rs1m"] for x in sect if x["ticker"] in CYCLICAL]
+            if d and c:
+                gap = sum(d) / len(d) - sum(c) / len(c)
+                L.append("• Defensive sectors are %s cyclicals by %.1f pts over 1 month: %s." % (
+                    "beating" if gap > 0 else "trailing", abs(gap),
+                    "a risk-off tone (money favouring safety)" if gap > 1 else "a risk-on tone (money favouring growth)" if gap < -1 else "no strong rotation signal"))
+            above200 = sum(1 for x in sect if x["ma200"] and x["price"] >= x["ma200"])
+            L.append("• Breadth: %d/11 sectors above their 200-day average." % above200)
+        L.append("\n**Risks & catalysts**")
+        L += _risk_lines(r)
+        if spy and spy["ma50"] and spy["ma200"]:
+            L.append("\n**Bull case / bear case**")
+            L += _cases("SPY", spy["price"], spy["ma50"], spy["ma200"])
+    else:
+        d = r["data"]
+        L.append("**What's moving**")
+        vr = (d["vol"] / d["avg_vol"]) if d["avg_vol"] else None
+        L.append("• %s %+.2f%% (%+.2f)%s." % (d["ticker"], d["chg_pct"], d["chg"],
+                                              (" on %.2f× average volume (%s)" % (vr, "heavy, a more convincing move" if vr >= 1.3 else "light, a less convincing move" if vr <= 0.7 else "normal")) if vr else ""))
+        for h in news[:3]:
+            L.append("• Headline: %s" % h["title"])
+        if news:
+            L.append("_Headlines are context, not confirmed causes._")
+        L.append("\n**Trend & momentum**")
+        L += _trend_lines(d["ticker"], d["price"], d["ma50"], d["ma200"], d["rsi"], d["r1m"], d["r3m"], d["hi52"])
+        extra = []
+        if d["holdings"]:
+            top = sum((p or 0) for s, n, p in d["holdings"]) * 100
+            if top:
+                extra.append("• Concentration: the top 10 holdings are %.0f%% of the fund%s." % (top, ", so a few stocks drive it" if top >= 40 else ""))
+        if d["sectors"] and d["sectors"][0][1] >= 0.3:
+            extra.append("• Sector tilt: %.0f%% %s." % (d["sectors"][0][1] * 100, d["sectors"][0][0].replace("_", " ")))
+        L.append("\n**Risks & catalysts**")
+        L += _risk_lines(r, extra)
+        if d["ma50"] and d["ma200"]:
+            L.append("\n**Bull case / bear case**")
+            L += _cases(d["ticker"], d["price"], d["ma50"], d["ma200"], d["hi52"], d["lo52"])
+    return "\n".join(L)
+
+
 # ---------------------------------------------------------------- plain-text preview (CLI)
 
 def _fmt_pct(v):
@@ -473,10 +604,11 @@ if __name__ == "__main__":
     res = research(q, "extended" if ext else "quick")
     print(preview(res))
     if ext:
-        print("\nnews:", [h["title"] for h in res.get("news") or []][:5])
-        print("macro:", res.get("macro"))
-        try:
-            text, model = ai_brief(res)
-            print("\n--- brief (%s) ---\n%s" % (model, text))
-        except Exception as e:
-            print("AI brief failed: %s: %s" % (type(e).__name__, e))
+        if os.environ.get("ANTHROPIC_API_KEY"):
+            try:
+                text, model = ai_brief(res)
+                print("\n--- AI brief (%s) ---\n%s" % (model, text))
+            except Exception as e:
+                print("AI brief failed: %s: %s" % (type(e).__name__, e))
+        else:
+            print("\n--- automated read (rules-based, free) ---\n%s" % rules_brief(res))

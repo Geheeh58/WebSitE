@@ -76,7 +76,7 @@ def _ai_error_text(e):
     try:
         import anthropic
     except ImportError:
-        return "the anthropic package isn't installed (pip install -r gold/requirements.txt)"
+        return "the anthropic package isn't installed (pip install -r gold/requirements-ai.txt)"
     if isinstance(e, anthropic.AuthenticationError):
         return "the Anthropic API key was rejected"
     if isinstance(e, anthropic.RateLimitError):
@@ -140,15 +140,21 @@ async def market_cmd(interaction: discord.Interaction, query: str, depth: app_co
     color = data_embed.color
     embeds = [data_embed]
     if mode == "extended":
-        if not os.environ.get("ANTHROPIC_API_KEY"):
-            r["notes"].append("AI analysis skipped: ANTHROPIC_API_KEY isn't set on the bot.")
-        else:
+        brief = None
+        if os.environ.get("ANTHROPIC_API_KEY"):  # optional paid upgrade: Claude-written brief with web search
             try:
                 text, model = await asyncio.wait_for(asyncio.to_thread(market.ai_brief, r), timeout=180)
-                embeds += md.brief_embeds(r, text, model, color)
+                brief = md.brief_embeds(r, text, model, color)
             except Exception as e:
                 log("/market %s from %s: AI brief failed: %s: %s" % (query, who, type(e).__name__, e))
-                r["notes"].append("AI analysis unavailable (%s). Data above is complete." % _ai_error_text(e))
+                r["notes"].append("AI analysis unavailable (%s); showing the automated read instead." % _ai_error_text(e))
+        if brief is None:  # free default: rules-based read of the same data
+            try:
+                brief = md.brief_embeds(r, market.rules_brief(r), None, color)
+            except Exception as e:
+                log("/market %s from %s: automated read failed: %s: %s" % (query, who, type(e).__name__, e))
+                r["notes"].append("Analysis unavailable (%s). Data above is complete." % type(e).__name__)
+        embeds += brief or []
     md.notes_field(data_embed, r["notes"])
 
     try:
