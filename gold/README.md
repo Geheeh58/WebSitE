@@ -104,3 +104,33 @@ Your broker's GOLD price can differ from these by a few dollars. Check levels ag
 - **Fair value gap:** a 3-candle gap not yet filled. Shown when no order block is nearby.
 - **Setup:** entry at the edge of the nearest 15m zone (or 4H if no 15m zone is within reach), stop 0.25× ATR beyond it, target at the nearest liquidity (previous day or 5-day high/low, 4H/15m swings, opposite 4H zone) giving at least 2R. Graded by agreement with the 1D+4H bias and the 5m trend.
 - **Trigger:** wait for price to tag the zone, then a 5m candle to close back on the trade's side of the entry.
+
+---
+
+# /market: ETF and S&P 500 research
+
+`/market query:<ticker>` researches one ETF or index (SPY, VOO, QQQ, IWM, ^GSPC, any sector ETF...). `/market query:overview` snapshots SPY, QQQ, DIA, IWM, VTI and the 11 sector ETFs (XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU, XLB, XLRE, XLC), ranked by one-month strength vs SPY.
+
+**depth** (optional): `extended` (default) = data + macro + headlines + AI-written analysis; `quick` = data only.
+
+What it posts:
+- **Data embed** (green/red by the day's move): price and daily change, market status (open / pre-market / after hours / closed, showing the last close when closed), 52-week range, YTD / 1M / 3M / 1Y returns, volume vs average, 50- and 200-day moving averages (above/below), RSI(14); for ETFs the expense ratio, AUM, top 10 holdings and sector weights. Extended adds VIX, the US 10-year yield, this week's USD high-impact events (FOMC, CPI, jobs, GDP...) and recent headlines.
+- **Research brief embed** (extended): what's driving the move (tied to cited news, never invented), trend and momentum, sector rotation (overview), risks and catalysts, a bull case and a bear case. Written by Claude (`claude-sonnet-5-5` by default, `CLAUDE_MODEL` to change) with web search for fresh news. It never gives buy/sell recommendations.
+- Every response says: *For informational purposes only. Not financial advice.*
+
+Reliability: results are cached per ticker for 5 minutes; extended mode has a 30-second per-user cooldown; if the news or the AI step fails, the data embed is still posted with a note saying what's missing. Unknown tickers get a clear error.
+
+**Data sources:** Yahoo Finance (prices, fund profile, holdings, sector weights; free, no key), Yahoo Finance RSS (headlines), Forex Factory's weekly calendar (US events), and the Anthropic API with web search (analysis; needs `ANTHROPIC_API_KEY`). Each extended request costs a few cents of Anthropic API usage.
+
+## Setup for /market
+1. Update the code and packages: `cd ~/website && git pull && pip install -r gold/requirements.txt` (on Termux the `anthropic` package compiles a couple of parts with Rust, which the setup script installed; allow a few minutes).
+2. Optional, for AI analysis: create an API key at console.anthropic.com → API keys and add it to `~/.gold_env` (see `gold/.env.example`): `nano ~/.gold_env`, add `export ANTHROPIC_API_KEY="..."`, save. Without it, extended mode posts the data plus a note.
+3. Restart the bot: `bash ~/website/gold/start-termux.sh`.
+4. The bot needs **Embed Links** permission in the channel (in addition to View Channels and Send Messages). If embeds don't show, re-invite it with that permission ticked or add it in the channel's permissions.
+
+## Test without Discord
+```bash
+python3 gold/market.py SPY               # quick data snapshot in the terminal
+python3 gold/market.py overview
+python3 gold/market.py QQQ --extended    # also calls Claude (needs ANTHROPIC_API_KEY; costs a few cents)
+```

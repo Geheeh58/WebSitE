@@ -31,9 +31,12 @@ fi
 if [ "$ans" = "y" ] || [ "$ans" = "Y" ]; then
   read -r -s -p "Paste the bot token (hidden while you paste), then Enter: " TOKEN; echo
   read -r -p "Paste your server ID, then Enter: " GUILD; echo
+  read -r -s -p "Optional: paste your Anthropic API key for /market AI analysis (hidden; Enter to skip): " AKEY; echo
   if [ -z "$TOKEN" ]; then echo "No token given. Run this script again."; exit 1; fi
   umask 077
   printf 'export DISCORD_BOT_TOKEN="%s"\nexport DISCORD_GUILD_ID="%s"\n' "$TOKEN" "$GUILD" > "$HOME/.gold_env"
+  if [ -n "$AKEY" ]; then printf 'export ANTHROPIC_API_KEY="%s"\n' "$AKEY" >> "$HOME/.gold_env"; fi
+  unset AKEY
   chmod 600 "$HOME/.gold_env"
   unset TOKEN
   echo "Saved to ~/.gold_env (only Termux can read it)."
