@@ -218,6 +218,14 @@ def overview_embed(r, max_loss=None):
         longs = sum(1 for x in ok if x.get("trig_long"))
         shorts = sum(1 for x in ok if x.get("trig_short"))
         e.add_field(name="Breadth", value="%d/11 sectors above VWAP\nORB: %d broke up, %d broke down" % (above, longs, shorts), inline=True)
+    pm = [x for x in ok if x.get("pre_now")]
+    if pm:
+        pm.sort(key=lambda x: -x["pre_now"]["gap_pct"])
+        spy_pm = spy.get("pre_now") if spy else None
+        head_pm = ("SPY pre-market %s (%.2f)\n" % (_pct(spy_pm["gap_pct"]), spy_pm["price"])) if spy_pm else ""
+        e.add_field(name="Pre-market gaps (before the bell)", value=_cut(head_pm + "Up most: " + ", ".join(
+            "%s %s" % (x["ticker"], _pct(x["pre_now"]["gap_pct"])) for x in pm[:3]) + "\nDown most: " + ", ".join(
+            "%s %s" % (x["ticker"], _pct(x["pre_now"]["gap_pct"])) for x in pm[-3:][::-1]), 1024), inline=False)
     if spy:
         e.add_field(name="SPY key levels", value=_cut(_levels_text(spy, spy["price"]), 1024), inline=True)
         setups = M.orb_setups(spy, max_loss)
@@ -259,7 +267,10 @@ def top3_embed(r, max_loss=None):
     picks, skipped = M.top_picks(rows, 3, max_loss)
     spy = next((x for x in rows if x["ticker"] == "SPY" and not x.get("error")), None)
     live = bool(spy and spy.get("live"))
-    when = "right now" if live else "from the last session (for review; refreshes live when the market is open)"
+    pre = bool(spy and spy.get("state") == "PRE")
+    when = ("right now" if live else
+            "from yesterday's session: today's ranking needs the 9:30–9:45 opening range, so treat these as names to watch at the open" if pre
+            else "from the last session (for review; refreshes live when the market is open)")
     e = discord.Embed(title="🏆 Top 3 for today: long day-trade setups", color=GREEN if picks else GREY, timestamp=r["fetched"])
     lines = ["Best setups %s, ranked by fixed rules across SPY, QQQ, DIA, IWM, VTI and the 11 sector ETFs." % when, ""]
     if spy and spy.get("vwap") and spy["price"] < spy["vwap"]:

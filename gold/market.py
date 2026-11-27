@@ -281,7 +281,16 @@ def intraday(ticker):
             rvol = vol / (sum(past) / len(past))
 
     reg_all = [b for b in bars if is_reg(b)]
+    # Pre-market of a NEWER day (today, before the bell): gap vs the last close
+    later = [b for b in bars if b["t"].date() > day and (b["t"].hour, b["t"].minute) < (9, 30)]
+    pre_now = None
+    if later:
+        last_close = reg[-1]["c"] if reg else price
+        pre_now = {"date": later[-1]["t"].date(), "price": later[-1]["c"], "high": max(b["h"] for b in later),
+                   "low": min(b["l"] for b in later), "gap_pct": (later[-1]["c"] / last_close - 1) * 100,
+                   "vol": sum(b["v"] for b in later)}
     return {
+        "pre_now": pre_now,
         "session_date": day, "state": state, "live": live, "price": price, "prev_close": prev_close,
         "open": reg[0]["o"] if reg else None, "hod": max(b["h"] for b in reg) if reg else None,
         "lod": min(b["l"] for b in reg) if reg else None, "vwap": vwap,
