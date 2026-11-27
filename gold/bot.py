@@ -96,13 +96,15 @@ async def _market_autocomplete(interaction: discord.Interaction, current: str):
     return [app_commands.Choice(name=s, value=s) for s in hits[:25]]
 
 
-@tree.command(name="market", description="Research brief on an ETF or index (SPY, QQQ, ^GSPC...) or 'overview' for the whole market")
+@tree.command(name="market", description="Day-trading brief on an ETF or index (SPY, QQQ, ^GSPC...) or 'overview' for the whole market")
 @app_commands.describe(query="A ticker like SPY, VOO, QQQ, IWM, ^GSPC, or 'overview' for broad + sector ETFs",
-                       depth="quick = data only; extended (default) = data + news + AI-written analysis")
+                       depth="quick = data only; extended (default) = data + news + analysis",
+                       max_loss="Optional: your max loss per trade in USD, to size the opening-range plans in shares")
 @app_commands.choices(depth=[app_commands.Choice(name="extended (data + news + AI analysis)", value="extended"),
                              app_commands.Choice(name="quick (data only)", value="quick")])
 @app_commands.autocomplete(query=_market_autocomplete)
-async def market_cmd(interaction: discord.Interaction, query: str, depth: app_commands.Choice[str] = None):
+async def market_cmd(interaction: discord.Interaction, query: str, depth: app_commands.Choice[str] = None,
+                     max_loss: app_commands.Range[float, 1, 100000] = None):
     t0 = time.monotonic()
     mode = depth.value if depth else "extended"
     who = "%s in #%s" % (interaction.user, getattr(interaction.channel, "name", "DM"))
@@ -136,7 +138,7 @@ async def market_cmd(interaction: discord.Interaction, query: str, depth: app_co
         await interaction.edit_original_response(content="Market data failed: %s: %s. Try again in a minute." % (type(e).__name__, e))
         return
 
-    data_embed = md.overview_embed(r) if r["mode"] == "overview" else md.ticker_embed(r)
+    data_embed = md.overview_embed(r, max_loss) if r["mode"] == "overview" else md.ticker_embed(r, max_loss)
     color = data_embed.color
     embeds = [data_embed]
     if mode == "extended":

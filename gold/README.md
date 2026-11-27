@@ -107,23 +107,31 @@ Your broker's GOLD price can differ from these by a few dollars. Check levels ag
 
 ---
 
-# /market: ETF and S&P 500 research
+# /market: day-trading brief for ETFs and the S&P 500
 
-`/market query:<ticker>` researches one ETF or index (SPY, VOO, QQQ, IWM, ^GSPC, any sector ETF...). `/market query:overview` snapshots SPY, QQQ, DIA, IWM, VTI and the 11 sector ETFs (XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU, XLB, XLRE, XLC), ranked by one-month strength vs SPY.
+`/market query:<ticker>` covers one ETF or index (SPY, VOO, QQQ, IWM, ^GSPC, any sector ETF...). `/market query:overview` covers SPY, QQQ, DIA, IWM, VTI and the 11 sector ETFs (XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU, XLB, XLRE, XLC). Built for intraday trading: everything centres on today's session.
 
-**depth** (optional): `extended` (default) = data + macro + headlines + AI-written analysis; `quick` = data only.
+Options: **depth** `extended` (default: data + macro + headlines + analysis) or `quick` (data only); **max_loss** (optional, USD) sizes the opening-range plans in shares.
 
-What it posts:
-- **Data embed** (green/red by the day's move): price and daily change, market status (open / pre-market / after hours / closed, showing the last close when closed), 52-week range, YTD / 1M / 3M / 1Y returns, volume vs average, 50- and 200-day moving averages (above/below), RSI(14); for ETFs the expense ratio, AUM, top 10 holdings and sector weights. Extended adds VIX, the US 10-year yield, this week's USD high-impact events (FOMC, CPI, jobs, GDP...) and recent headlines.
-- **Analysis embed** (extended), under the same headings either way (what's moving, trend and momentum, sector rotation for the overview, risks and catalysts, bull case / bear case):
-  - **Free by default: "Automated read".** Written by fixed rules from the data: moving averages, RSI, momentum, volume, defensive-vs-cyclical rotation, breadth, concentration, VIX/yield/events, and conditional bull/bear levels. Headlines are listed as context, never claimed as causes. No API, no cost.
-  - **Optional paid upgrade: "Research brief" by Claude.** If `ANTHROPIC_API_KEY` is set (and `pip install -r gold/requirements-ai.txt`), Claude (`claude-sonnet-5-5`, change with `CLAUDE_MODEL`) writes the brief with web search, tying moves to cited news. A few cents per request. If it fails, the bot falls back to the automated read.
-  - Neither gives buy/sell recommendations.
-- Every response says: *For informational purposes only. Not financial advice.*
+**Single ticker** (embed green/red by today's move):
+- Session clock: open / opening range forming / power hour / past flat-by / pre-market / closed, minutes to the close (early closes detected), shown in each viewer's local time.
+- **Today:** open, high, low, VWAP and price vs VWAP, the gap, how much of the daily ATR is already used.
+- **Opening range (9:30–9:45 ET):** high/low/midpoint and when a 5-minute close broke out up or down.
+- **Volume & volatility:** relative volume vs the same time on recent days, 5-minute ATR, daily ATR.
+- **Key levels** around price: pre-market high/low, previous-day high/low/close, opening range, VWAP, high/low of day.
+- **Opening-range breakout plans** (long above / short below the range): entry, stop at the range midpoint, 2R target, risk per share, status (waiting / triggered / failed), shares for your max_loss.
+- Daily context (50/200-day averages, RSI, 1-month return) and the top holdings' moves today.
 
-Reliability: results are cached per ticker for 5 minutes; extended mode has a 30-second per-user cooldown; if news or the AI step fails, the data embed is still posted (with the automated read) and a note says what's missing. Unknown tickers get a clear error.
+**Overview:** a table of every ETF with today's change, vs VWAP, vs SPY, opening-range breakout direction and RVOL; strongest/weakest sectors vs SPY today; breadth (sectors above VWAP, breakouts up/down); SPY's key levels and breakout plans.
 
-**Data sources (all free, no keys):** Yahoo Finance (prices, fund profile, holdings, sector weights), Yahoo Finance RSS (headlines), Forex Factory's weekly calendar (US events). Optional and paid: the Anthropic API with web search, only if you add a key.
+**Analysis embed** (extended), headings: bias, levels to watch, volume & volatility, (sector rotation), if / then scenarios, timing & catalysts (today's USD events with a "no entries 30 min either side" warning, VIX, yields, headlines).
+- **Free by default: "Automated read"**, written by fixed rules from the data. Headlines are context, never claimed as causes.
+- **Optional paid upgrade: Claude's brief** with web search if `ANTHROPIC_API_KEY` is set (and `pip install -r gold/requirements-ai.txt`); falls back to the automated read if it fails.
+- Neither gives buy/sell recommendations. Every response says: *For informational purposes only. Not financial advice.*
+
+Reliability: results cached per ticker for 5 minutes; extended mode has a 30-second per-user cooldown; if news or analysis fails, the data embed is still posted with a note.
+
+**Data (free, no keys):** Yahoo Finance 5-minute bars with pre-market (5 days, for relative volume), daily bars, fund data and holdings; Yahoo Finance RSS headlines; Forex Factory's weekly calendar. Free intraday data can lag by a minute or so: confirm prices in your broker.
 
 ## Setup for /market
 1. Update the code: `cd ~/website && git pull` (no new packages needed for the free version).

@@ -1,4 +1,4 @@
-"""Discord embeds for /market (data snapshot + research brief), within Discord's limits:
+"""Discord embeds for /market (day-trading snapshot + analysis), within Discord's limits:
 title <= 256, description <= 4096, field value <= 1024, <= 25 fields, <= 6000 characters
 per message across all embeds, <= 10 embeds per message."""
 import discord
@@ -92,29 +92,97 @@ def _context_fields(e, r):
         e.add_field(name="Headlines (Yahoo Finance, 72h, leads not facts)", value=val, inline=False)
 
 
-def ticker_embed(r):
-    d = r["data"]
-    color = GREEN if d["chg_pct"] >= 0 else RED
-    e = discord.Embed(
-        title=_cut("%s · %s" % (d["ticker"], d["name"]), 256),
-        url="https://finance.yahoo.com/quote/%s" % d["ticker"],
-        description="**%.2f %s**  %+.2f (%s)\n%s" % (d["price"], d["currency"], d["chg"], _pct(d["chg_pct"]),
-                                                    _state_line(d["market_state"], d["market_time"])),
-        color=color, timestamp=r["fetched"])
-    off_hi = (d["price"] / d["hi52"] - 1) * 100 if d["hi52"] else None
-    e.add_field(name="52-week range", value="%.2f – %.2f\n%s from high" % (d["lo52"], d["hi52"], _pct(off_hi, 1)), inline=True)
-    e.add_field(name="Returns", value="YTD %s\n1M %s\n3M %s\n1Y %s" % (_pct(d["ytd"]), _pct(d["r1m"]), _pct(d["r3m"]), _pct(d["r1y"])), inline=True)
-    ratio = (d["vol"] / d["avg_vol"]) if d["avg_vol"] else None
-    e.add_field(name="Volume", value="%s vs avg %s\n%s" % (_vol(d["vol"]), _vol(d["avg_vol"]), ("%.2f× average" % ratio) if ratio else ""), inline=True)
-    r14 = d["rsi"]
-    rsi_read = "n/a" if r14 is None else "%.0f (%s)" % (r14, "overbought" if r14 >= 70 else "oversold" if r14 <= 30 else "neutral")
-    e.add_field(name="Technicals", value="50-day MA: %s\n200-day MA: %s\nRSI(14): %s" % (_vs(d["price"], d["ma50"]), _vs(d["price"], d["ma200"]), rsi_read), inline=False)
-    if d["expense_ratio"] is not None or d["aum"]:
-        e.add_field(name="Fund", value="Expense ratio %s\nAUM %s" % (("%.2f%%" % (d["expense_ratio"] * 100)) if d["expense_ratio"] is not None else "n/a", _money(d["aum"])), inline=True)
-    if d["holdings"]:
-        e.add_field(name="Top 10 holdings", value=_cut("\n".join("%s %s" % (s or n, ("%.1f%%" % (p * 100)) if p else "") for s, n, p in d["holdings"]), 1024), inline=True)
-    if d["sectors"]:
-        e.add_field(name="Sector weights", value=_cut("\n".join("%s %.1f%%" % (k.replace("_", " ").title(), w * 100) for k, w in d["sectors"][:8]), 1024), inline=True)
+def _session_line(i):
+    """Session status and clock for day trading."""
+    if not i:
+        return ""
+    now = i["now"]
+    loc = lambda t: "<t:%d:t>" % int(t.timestamp())  # each viewer's local time
+    early = " · ⚠️ early close" if i["early_close"] else ""
+    if i["live"]:
+        left = int((i["close_at"] - now).total_seconds() // 60)
+        mins = int((now - i["start_at"]).total_seconds() // 60)
+        phase = ("opening range forming (until 9:45 ET), no entries yet" if mins < M.OR_MINUTES else
+                 "past flat-by: close day trades" if now >= i["flat_by"] else
+                 "power hour" if left <= 60 else "session open")
+        return "🟢 %s · %d min to close (%s ET, %s your time)%s" % (phase, left, i["close_at"].strftime("%H:%M"), loc(i["close_at"]), early)
+    if i["state"] == "PRE":
+        return "🌅 Pre-market · opens %s ET (%s your time) · levels below are from the last session%s" % (
+            i["start_at"].strftime("%H:%M"), loc(i["start_at"]), early)
+    return "🌙 Market closed · showing the session of %s · use these levels to plan the next session" % i["session_date"].strftime("%a %d %b")
+
+
+def _lv(v):
+    return "–" if v is None else "%.2f" % v
+
+
+def _levels_text(i, price):
+    """Key intraday levels, sorted top to bottom around the current price."""
+    pts = [("Pre-market high", i["pmh"]), ("Pre-market low", i["pml"]), ("Prev. day high", i["pdh"]),
+           ("Prev. day low", i["pdl"]), ("Prev. close", i["prev_close"]), ("Opening-range high", i["orh"]),
+           ("Opening-range low", i["orl"]), ("VWAP", i["vwap"]), ("High of day", i["hod"]), ("Low of day", i["lod"])]
+    pts = sorted([(n, v) for n, v in pts if v is not None], key=lambda x: -x[1])
+    lines, placed = [], False
+    for n, v in pts:
+        if not placed and v < price:
+            lines.append("➡️ **%.2f price**" % price)
+            placed = True
+        lines.append("%.2f %s" % (v, n))
+    if not placed:
+        lines.append("➡️ **%.2f price**" % price)
+    return "\n".join(lines)
+
+
+def _setup_lines(setups):
+    out = []
+    for s in setups:
+        size = ""
+        if "shares" in s:
+            size = (" · **%d sh** (≈$%.2f at stop)" % (s["shares"], s["loss"])) if s["shares"] else " · doesn't fit your max loss"
+        out.append("%s **ORB %s** %.2f · SL %.2f · TP %.2f (2R) · risk %.2f/sh%s\n   _%s_" % (
+            "🟢" if s["side"] == "LONG" else "🔴", s["side"], s["entry"], s["stop"], s["target"], s["risk"], size, s["status"]))
+    return "\n".join(out)
+
+
+def ticker_embed(r, max_loss=None):
+    d, i = r["data"], r.get("intra")
+    price = i["price"] if i else d["price"]
+    chg = i["chg_pct"] if i and i["chg_pct"] is not None else d["chg_pct"]
+    color = GREEN if chg >= 0 else RED
+    gap = (" · gap %s" % _pct(i["gap_pct"])) if i and i["gap_pct"] is not None else ""
+    e = discord.Embed(title=_cut("%s · %s" % (d["ticker"], d["name"]), 256),
+                      url="https://finance.yahoo.com/quote/%s" % d["ticker"],
+                      description="**%.2f %s**  %s today%s\n%s" % (price, d["currency"], _pct(chg), gap,
+                                                                  _session_line(i) or _state_line(d["market_state"], d["market_time"])),
+                      color=color, timestamp=r["fetched"])
+    if i:
+        vw = ""
+        if i["vwap"]:
+            vw = "VWAP %.2f · price **%s** (%s)" % (i["vwap"], "above" if price >= i["vwap"] else "below", _pct((price / i["vwap"] - 1) * 100))
+        rng = (i["hod"] - i["lod"]) if i["hod"] is not None else None
+        used = ("%.0f%% of daily ATR (%.2f) used" % (rng / d["atr_d"] * 100, d["atr_d"])) if rng and d.get("atr_d") else ""
+        e.add_field(name="Today", value="\n".join(x for x in [
+            "Open %s · High %s · Low %s" % (_lv(i["open"]), _lv(i["hod"]), _lv(i["lod"])), vw, used] if x), inline=False)
+        if i["or_complete"]:
+            ev = sorted([(t["time"], w) for t, w in ((i["trig_long"], "up"), (i["trig_short"], "down")) if t])
+            st = ["broke **%s** %s ET" % (w, tm) for tm, w in ev]
+            e.add_field(name="Opening range (9:30–9:45 ET)", value="%s – %s (mid %.2f)\n%s" % (
+                _lv(i["orl"]), _lv(i["orh"]), (i["orh"] + i["orl"]) / 2, ", then ".join(st) if st else "inside the range, no breakout yet"), inline=True)
+        rv = i["rvol"]
+        rv_txt = ("%.2f× normal for this time%s" % (rv, " 🔥" if rv >= 1.5 else " (thin)" if rv < 0.7 else "")) if rv else "n/a"
+        e.add_field(name="Volume & volatility", value="RVOL %s\n5m ATR %s · daily ATR %s" % (rv_txt, _lv(i["atr5"]), _lv(d.get("atr_d"))), inline=True)
+        e.add_field(name="Key levels", value=_cut(_levels_text(i, price), 1024), inline=False)
+        setups = M.orb_setups(i, max_loss)
+        if setups:
+            e.add_field(name="Opening-range breakout plans (rules, not advice)", value=_cut(_setup_lines(setups), 1024), inline=False)
+    trend = "Price %s 50-day (%s), %s 200-day (%s) · RSI(14) %s · 1M %s" % (
+        "above" if d["ma50"] and d["price"] >= d["ma50"] else "below", _lv(d["ma50"]),
+        "above" if d["ma200"] and d["price"] >= d["ma200"] else "below", _lv(d["ma200"]),
+        "%.0f" % d["rsi"] if d["rsi"] is not None else "n/a", _pct(d["r1m"], 1))
+    e.add_field(name="Daily context", value=trend, inline=False)
+    ht = r.get("holdings_today") or {}
+    if ht:
+        e.add_field(name="Top holdings today", value=" · ".join("%s %s" % (s, _pct(v, 1)) for s, v in sorted(ht.items(), key=lambda x: -x[1])), inline=False)
     if d.get("fund_note"):
         r["notes"].append(d["fund_note"])
     _context_fields(e, r)
@@ -122,32 +190,39 @@ def ticker_embed(r):
     return e
 
 
-def overview_embed(r):
+def overview_embed(r, max_loss=None):
     rows = r["data"]["rows"]
     spy = r["data"]["spy"]
-    color = GREEN if spy and spy["chg_pct"] >= 0 else RED if spy else GREY
+    color = GREEN if spy and (spy["chg_pct"] or 0) >= 0 else RED if spy else GREY
 
     def line(x):
         if x.get("error"):
             return "%-5s no data" % x["ticker"]
-        ma = ("↑" if x["ma50"] and x["price"] >= x["ma50"] else "↓") + ("↑" if x["ma200"] and x["price"] >= x["ma200"] else "↓")
-        return "%-5s %8.2f %7s %7s %7s  %s" % (x["ticker"], x["price"], _pct(x["chg_pct"]), _pct(x["r1m"], 1),
-                                               _pct(x.get("rs1m"), 1) if x["ticker"] != "SPY" else "   —", ma)
+        orb = ("↑" if x.get("trig_long") else "") + ("↓" if x.get("trig_short") else "") or "–"
+        rv = ("%.1f" % x["rvol"]) if x.get("rvol") else " –"
+        return "%-5s %7s %7s %7s %-3s %4s" % (x["ticker"], _pct(x["chg_pct"]), _pct(x.get("vs_vwap"), 1),
+                                              _pct(x.get("rs_today"), 1) if x["ticker"] != "SPY" else "   —", orb, rv)
 
     broad = [x for x in rows if x["ticker"] in M.BROAD]
-    sect = sorted([x for x in rows if x["ticker"] in M.SECTORS], key=lambda x: -(x.get("rs1m") or -999))
-    head = "%-5s %8s %7s %7s %7s  %s" % ("ETF", "Price", "1D", "1M", "vsSPY", "MA")
-    desc = "%s\n```\n%s\n%s\n\nSECTORS (by 1M strength vs SPY)\n%s\n```\n_MA: ↑/↓ = price above/below the 50-day, then the 200-day average._" % (
-        _state_line(r["data"]["market_state"] or "", r["fetched"]), head, "\n".join(line(x) for x in broad),
+    sect = sorted([x for x in rows if x["ticker"] in M.SECTORS], key=lambda x: -(x.get("rs_today") if x.get("rs_today") is not None else -999))
+    head = "%-5s %7s %7s %7s %-3s %4s" % ("ETF", "Today", "vsVWAP", "vsSPY", "ORB", "RVOL")
+    desc = "%s\n```\n%s\n%s\n\nSECTORS (strongest vs SPY today first)\n%s\n```\n_ORB ↑/↓ = 5m close above/below the 9:30–9:45 range. RVOL = volume vs normal for this time._" % (
+        _session_line(spy) if spy else "", head, "\n".join(line(x) for x in broad),
         "\n".join("%s %s" % (line(x), M.SECTORS[x["ticker"]][:11]) for x in sect))
-    e = discord.Embed(title="US market overview", description=_cut(desc, 4096), color=color, timestamp=r["fetched"])
+    e = discord.Embed(title="US market: day-trading overview", description=_cut(desc, 4096), color=color, timestamp=r["fetched"])
     ok = [x for x in sect if not x.get("error")]
     if ok:
-        e.add_field(name="1M leaders vs SPY", value="\n".join("%s %s (%s)" % (x["ticker"], M.SECTORS[x["ticker"]], _pct(x["rs1m"], 1)) for x in ok[:3]), inline=True)
-        e.add_field(name="1M laggards vs SPY", value="\n".join("%s %s (%s)" % (x["ticker"], M.SECTORS[x["ticker"]], _pct(x["rs1m"], 1)) for x in ok[-3:][::-1]), inline=True)
-        above200 = sum(1 for x in ok if x["ma200"] and x["price"] >= x["ma200"])
-        up = sum(1 for x in ok if x["chg_pct"] > 0)
-        e.add_field(name="Breadth", value="%d/11 sectors up today\n%d/11 above 200-day MA" % (up, above200), inline=True)
+        e.add_field(name="Strongest vs SPY today", value="\n".join("%s %s (%s)" % (x["ticker"], M.SECTORS[x["ticker"]], _pct(x["rs_today"], 1)) for x in ok[:3]), inline=True)
+        e.add_field(name="Weakest vs SPY today", value="\n".join("%s %s (%s)" % (x["ticker"], M.SECTORS[x["ticker"]], _pct(x["rs_today"], 1)) for x in ok[-3:][::-1]), inline=True)
+        above = sum(1 for x in ok if x.get("vs_vwap") is not None and x["vs_vwap"] >= 0)
+        longs = sum(1 for x in ok if x.get("trig_long"))
+        shorts = sum(1 for x in ok if x.get("trig_short"))
+        e.add_field(name="Breadth", value="%d/11 sectors above VWAP\nORB: %d broke up, %d broke down" % (above, longs, shorts), inline=True)
+    if spy:
+        e.add_field(name="SPY key levels", value=_cut(_levels_text(spy, spy["price"]), 1024), inline=True)
+        setups = M.orb_setups(spy, max_loss)
+        if setups:
+            e.add_field(name="SPY opening-range plans (rules, not advice)", value=_cut(_setup_lines(setups), 1024), inline=False)
     _context_fields(e, r)
     e.set_footer(text=_footer(r))
     return e

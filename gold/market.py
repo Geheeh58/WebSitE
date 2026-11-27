@@ -181,6 +181,169 @@ def _ytd(bars):
     return (bars[-1]["c"] / prev[-1]["c"] - 1) * 100 if prev else None
 
 
+# ---------------------------------------------------------------- intraday (day trading)
+
+OR_MINUTES = 15  # opening range: 9:30-9:45 New York
+
+
+def _atr(bars, n=14):
+    trs = []
+    for i, b in enumerate(bars):
+        pc = bars[i - 1]["c"] if i else b["c"]
+        trs.append(max(b["h"] - b["l"], abs(b["h"] - pc), abs(b["l"] - pc)))
+    if not trs:
+        return None
+    if len(trs) < n:
+        return sum(trs) / len(trs)
+    a = sum(trs[:n]) / n
+    for tr in trs[n:]:
+        a = (a * (n - 1) + tr) / n
+    return a
+
+
+def intraday(ticker):
+    """Today's session on 5-minute bars (pre-market included): gap, VWAP, opening range and
+    breakout status, relative volume at this time of day, 5m ATR, previous-day levels."""
+    d = _get_json("https://query2.finance.yahoo.com/v8/finance/chart/%s?range=5d&interval=5m&includePrePost=true"
+                  % urllib.parse.quote(ticker))
+    res = (d.get("chart") or {}).get("result")
+    if not res:
+        raise InvalidTicker("no intraday data")
+    r = res[0]
+    meta = r["meta"]
+    q = r["indicators"]["quote"][0]
+    now = dt.datetime.now(NY)
+    bars = []
+    for i, t in enumerate(r.get("timestamp") or []):
+        c = q["close"][i]
+        if c is None:
+            continue
+        tt = dt.datetime.fromtimestamp(t, NY)
+        bars.append({"t": tt, "o": q["open"][i] or c, "h": q["high"][i] or c, "l": q["low"][i] or c, "c": c,
+                     "v": (q.get("volume") or [0])[i] or 0})
+    if not bars:
+        raise InvalidTicker("no intraday data")
+
+    def is_reg(b, end_hm=(16, 0)):
+        hm = (b["t"].hour, b["t"].minute)
+        return (9, 30) <= hm < end_hm
+
+    reg_days = sorted({b["t"].date() for b in bars if is_reg(b)})
+    if not reg_days:
+        raise InvalidTicker("no regular-session data")
+    day = reg_days[-1]
+    per = (meta.get("currentTradingPeriod") or {}).get("regular") or {}
+    start = dt.datetime.fromtimestamp(per["start"], NY) if per.get("start") else None
+    end = dt.datetime.fromtimestamp(per["end"], NY) if per.get("end") else None
+    if not end or end.date() != day:
+        end = dt.datetime.combine(day, dt.time(16, 0), NY)
+    end_hm = (end.hour, end.minute)
+    today = [b for b in bars if b["t"].date() == day]
+    pre = [b for b in today if (b["t"].hour, b["t"].minute) < (9, 30)]
+    done = lambda b: b["t"] + dt.timedelta(minutes=5) <= now  # completed bars only
+    reg = [b for b in today if is_reg(b, end_hm) and done(b)] or [b for b in today if is_reg(b, end_hm)]
+    prev_days = [x for x in reg_days if x < day]
+    prev = [b for b in bars if prev_days and b["t"].date() == prev_days[-1] and is_reg(b)]
+
+    state = _state_from_meta(meta)
+    live = state == "REGULAR" and now.date() == day
+    price = meta.get("regularMarketPrice") or reg[-1]["c"]
+    prev_close = meta.get("previousClose") or (prev[-1]["c"] if prev else reg[0]["o"])
+    vol = sum(b["v"] for b in reg)
+    pv = sum((b["h"] + b["l"] + b["c"]) / 3 * b["v"] for b in reg)
+    vwap = pv / vol if vol else None
+
+    or_end = dt.datetime.combine(day, dt.time(9, 30), NY) + dt.timedelta(minutes=OR_MINUTES)
+    orb = [b for b in reg if b["t"] < or_end]
+    or_complete = bool(orb) and (not live or now >= or_end)
+    orh = max(b["h"] for b in orb) if orb else None
+    orl = min(b["l"] for b in orb) if orb else None
+    trig_long = trig_short = None
+    if or_complete:
+        for b in reg:
+            if b["t"] < or_end:
+                continue
+            if trig_long is None and b["c"] > orh:
+                trig_long = {"time": (b["t"] + dt.timedelta(minutes=5)).strftime("%H:%M"), "price": b["c"]}
+            if trig_short is None and b["c"] < orl:
+                trig_short = {"time": (b["t"] + dt.timedelta(minutes=5)).strftime("%H:%M"), "price": b["c"]}
+
+    # Relative volume: today's cumulative regular volume vs the average at the same time of day
+    rvol = None
+    if reg and prev_days:
+        cut = (reg[-1]["t"].hour, reg[-1]["t"].minute)
+        past = []
+        for pdy in prev_days[-4:]:
+            v = sum(b["v"] for b in bars if b["t"].date() == pdy and is_reg(b) and (b["t"].hour, b["t"].minute) <= cut)
+            if v:
+                past.append(v)
+        if past and vol:
+            rvol = vol / (sum(past) / len(past))
+
+    reg_all = [b for b in bars if is_reg(b)]
+    return {
+        "session_date": day, "state": state, "live": live, "price": price, "prev_close": prev_close,
+        "open": reg[0]["o"] if reg else None, "hod": max(b["h"] for b in reg) if reg else None,
+        "lod": min(b["l"] for b in reg) if reg else None, "vwap": vwap,
+        "gap_pct": ((reg[0]["o"] / prev_close - 1) * 100) if reg and prev_close else None,
+        "chg_pct": (price / prev_close - 1) * 100 if prev_close else None,
+        "pmh": max(b["h"] for b in pre) if pre else None, "pml": min(b["l"] for b in pre) if pre else None,
+        "pdh": max(b["h"] for b in prev) if prev else None, "pdl": min(b["l"] for b in prev) if prev else None,
+        "orh": orh, "orl": orl, "or_complete": or_complete, "trig_long": trig_long, "trig_short": trig_short,
+        "rvol": rvol, "atr5": _atr(reg_all[-60:]), "close_at": end, "flat_by": end - dt.timedelta(minutes=5),
+        "start_at": start if start and start.date() == day else dt.datetime.combine(day, dt.time(9, 30), NY),
+        "early_close": end_hm < (16, 0), "now": now,
+    }
+
+
+def orb_setups(i, max_loss=None):
+    """Opening-range breakout plans (long above the range high, short below the range low):
+    stop at the range midpoint, target 2R. Status says whether a 5m close has triggered it."""
+    if not i or not i["or_complete"] or i["orh"] is None:
+        return []
+    mid = (i["orh"] + i["orl"]) / 2
+    past_flat = i["live"] and i["now"] >= i["flat_by"]
+    out = []
+    for side, lvl, trig in (("LONG", i["orh"], i["trig_long"]), ("SHORT", i["orl"], i["trig_short"])):
+        entry = trig["price"] if trig else lvl
+        risk = abs(entry - mid)
+        if risk <= 0:
+            continue
+        target = entry + 2 * risk if side == "LONG" else entry - 2 * risk
+        if past_flat or not i["live"]:
+            status = "session over" if not i["live"] else "past flat-by time"
+            status = ("triggered %s at %.2f (%s)" % (trig["time"], trig["price"], status)) if trig else status
+        elif trig:
+            failed = (i["price"] < mid) if side == "LONG" else (i["price"] > mid)
+            status = "triggered %s at %.2f%s" % (trig["time"], trig["price"], ", now FAILED (back through the midpoint)" if failed else "")
+        else:
+            status = "waiting for a 5m close %s %.2f" % ("above" if side == "LONG" else "below", lvl)
+        s = {"side": side, "entry": entry, "stop": mid, "target": target, "risk": risk, "status": status}
+        if max_loss:
+            s["shares"] = int(max_loss // risk)
+            s["loss"] = s["shares"] * risk
+        out.append(s)
+    return out
+
+
+def holdings_today(symbols):
+    """Today's % change for a few holdings (one spark request). {} on failure."""
+    if not symbols:
+        return {}
+    try:
+        d = _get_json("https://query1.finance.yahoo.com/v7/finance/spark?symbols=%s&range=1d&interval=1d"
+                      % urllib.parse.quote(",".join(symbols)))
+        out = {}
+        for r in (d.get("spark") or {}).get("result") or []:
+            m = r["response"][0]["meta"]
+            p, pc = m.get("regularMarketPrice"), m.get("chartPreviousClose") or m.get("previousClose")
+            if p and pc:
+                out[r["symbol"]] = (p / pc - 1) * 100
+        return out
+    except Exception:
+        return {}
+
+
 # ---------------------------------------------------------------- research
 
 def validate(ticker):
@@ -225,7 +388,7 @@ def ticker_data(ticker):
         "price": price, "prev": prev, "chg": price - prev, "chg_pct": (price / prev - 1) * 100,
         "hi52": max(b["h"] for b in last_year), "lo52": min(b["l"] for b in last_year),
         "ytd": _ytd(bars), "r1m": _ret_since(bars, 30), "r3m": _ret_since(bars, 91), "r1y": _ret_since(bars, 365),
-        "vol": vol, "avg_vol": avg_vol, "ma50": ma50, "ma200": ma200, "rsi": rsi(closes),
+        "vol": vol, "avg_vol": avg_vol, "ma50": ma50, "ma200": ma200, "rsi": rsi(closes), "atr_d": _atr(bars[-40:]),
         "market_state": state, "market_time": dt.datetime.fromtimestamp(mtime, UTC) if mtime else bars[-1]["t"],
         "expense_ratio": _raw(fp, "feesExpensesInvestment", "annualReportExpenseRatio"),
         "aum": _raw(sd, "totalAssets") or _raw(qs.get("defaultKeyStatistics", {}), "totalAssets"),
@@ -238,34 +401,22 @@ def ticker_data(ticker):
 
 
 def overview_data():
+    """Intraday snapshot of the broad and sector ETFs, with today's strength vs SPY."""
     rows = []
     for t in BROAD + list(SECTORS):
         try:
-            bars, meta = daily_bars(t, "1y")
+            x = intraday(t)
+            x.update(ticker=t, name=SECTORS.get(t, ""))
+            rows.append(x)
         except Exception:
             rows.append({"ticker": t, "error": True})
-            continue
-        closes = [b["c"] for b in bars]
-        price = meta.get("regularMarketPrice") or closes[-1]
-        prev = _prev_close(bars, meta)
-        rows.append({"ticker": t, "name": SECTORS.get(t, ""), "price": price, "chg_pct": (price / prev - 1) * 100,
-                     "r1m": _ret_since(bars, 30), "r3m": _ret_since(bars, 91), "ytd": _ytd(bars),
-                     "ma50": sma(closes, 50), "ma200": sma(closes, 200), "rsi": rsi(closes)})
-        time.sleep(0.2)
+        time.sleep(0.15)
     spy = next((r for r in rows if r["ticker"] == "SPY" and not r.get("error")), None)
     for r in rows:
-        if spy and not r.get("error"):
-            r["rs1m"] = (r["r1m"] or 0) - (spy["r1m"] or 0)
-            r["rs1d"] = r["chg_pct"] - spy["chg_pct"]
-    state = ""
-    try:
-        state = (summary("SPY").get("price", {}).get("marketState") or "").upper()
-    except Exception:
-        try:
-            state = _state_from_meta(daily_bars("SPY", "5d")[1])
-        except Exception:
-            pass
-    return {"rows": rows, "spy": spy, "market_state": state}
+        if spy and not r.get("error") and r.get("chg_pct") is not None:
+            r["rs_today"] = r["chg_pct"] - (spy["chg_pct"] or 0)
+            r["vs_vwap"] = ((r["price"] / r["vwap"] - 1) * 100) if r.get("vwap") else None
+    return {"rows": rows, "spy": spy, "market_state": spy["state"] if spy else ""}
 
 
 def macro():
@@ -353,6 +504,14 @@ def research(query, depth="extended"):
     data, hit = _cached(("data", key), overview_data if mode == "overview" else (lambda: ticker_data(key)))
     out = {"mode": mode, "key": key, "data": data, "cached": hit, "fetched": dt.datetime.now(UTC),
            "depth": depth, "notes": []}
+    if mode == "ticker":
+        try:
+            out["intra"], _ = _cached(("intra", key), lambda: intraday(key))
+        except Exception as e:
+            out["intra"] = None
+            out["notes"].append("Intraday data unavailable (%s); showing daily data only." % type(e).__name__)
+        syms = [h[0] for h in data["holdings"][:5] if h[0]]
+        out["holdings_today"], _ = _cached(("hold", key), lambda: holdings_today(syms)) if syms else ({}, False)
     if depth == "extended":
         try:
             out["macro"], _ = _cached(("macro",), macro)
@@ -372,18 +531,21 @@ def research(query, depth="extended"):
 
 # ---------------------------------------------------------------- AI brief (Claude)
 
-SYSTEM_PROMPT = """You are a markets research analyst writing a short brief for a Discord channel about US index ETFs.
+SYSTEM_PROMPT = """You are a market analyst writing a short DAY-TRADING brief for a Discord channel about US index and sector ETFs. Readers trade intraday and are flat by the close.
 
-Write only from the data block and from news you find with the web_search tool (use it for fresh market news, this week's major earnings and macro events; prefer Reuters, CNBC, Bloomberg, Yahoo Finance, AP, WSJ). Never invent prices, figures, causes or events. If a cause isn't supported by a headline or the data, say the move has no clear catalyst. When you cite news, name the outlet in brackets, e.g. [Reuters].
+Write only from the data block and from news you find with the web_search tool (use it for today's market-moving news, today's scheduled data and earnings, and anything unusual in the ticker; prefer Reuters, CNBC, Bloomberg, Yahoo Finance, AP, WSJ). Never invent prices, figures, causes or events. If a move has no supported catalyst, say so. When you cite news, name the outlet in brackets, e.g. [Reuters].
 
-You give analysis, not advice: never tell the reader to buy, sell, hold, enter or exit, never give price targets as recommendations, and never tailor anything to a person's situation.
+Focus on today's session: price vs VWAP, the 9:30-9:45 opening range and any breakout, the gap, relative volume, how much of the daily ATR is used, and the intraday levels in the data (pre-market high/low, previous-day high/low, high/low of day). Use the daily trend only as background.
 
-Format (Discord markdown, no tables, no preamble, at most about 2,800 characters in total). Use exactly these bold headings, in this order:
-**What's driving it** (2-4 bullets tying the price action to specific news or data)
-**Trend & momentum** (moving averages, RSI, returns; what they say, plainly)
-**Sector rotation** (overview mode only: leaders and laggards vs SPY and what that says about risk appetite; omit this heading for a single ticker)
-**Risks & catalysts** (upcoming events with dates when known; key risks)
-**Bull case / bear case** (one or two lines each, both conditional, e.g. "if X, then Y")"""
+You give analysis, not advice: never tell the reader to buy, sell, hold, enter or exit, never present a level as a recommendation, and never tailor anything to a person's situation. Describe conditions ("if price holds X, the next level is Y").
+
+Format (Discord markdown, no tables, no preamble, at most about 2,500 characters). Use exactly these bold headings, in this order:
+**Bias & what's driving it** (1-3 bullets: intraday bias from VWAP/opening range, tied to cited news or data)
+**Levels to watch** (support and resistance from the data, nearest first)
+**Volume & volatility** (RVOL, ATR used, VIX; what it means for follow-through and stop room)
+**Sector rotation** (overview mode only: today's leaders/laggards vs SPY and risk-on/risk-off; omit for a single ticker)
+**Timing & catalysts** (time left, scheduled events today with times, risks)
+**If / then** (one bull and one bear intraday scenario, both conditional, with levels)"""
 
 
 def _data_block(r):
@@ -391,12 +553,17 @@ def _data_block(r):
     def rnd(v, n=2):
         return round(v, n) if isinstance(v, (int, float)) else v
     if r["mode"] == "overview":
-        rows = [{k: rnd(v) for k, v in row.items()} for row in r["data"]["rows"] if not row.get("error")]
+        rows = [{k: (rnd(v) if not isinstance(v, (dt.datetime, dt.date)) else v.isoformat()) for k, v in row.items() if k != "now"}
+                for row in r["data"]["rows"] if not row.get("error")]
         payload = {"mode": "overview", "market_state": r["data"]["market_state"], "etfs": rows}
     else:
         d = r["data"]
         payload = {k: rnd(v) for k, v in d.items() if k not in ("holdings", "sectors", "market_time")}
         payload["market_time_utc"] = d["market_time"].isoformat()
+        i = r.get("intra") or {}
+        payload["intraday"] = {k: (rnd(v) if not isinstance(v, (dt.datetime, dt.date)) else v.isoformat())
+                               for k, v in i.items() if k not in ("now",)}
+        payload["holdings_today_pct"] = {k: rnd(v) for k, v in (r.get("holdings_today") or {}).items()}
         payload["top_holdings"] = [(s, rnd((p or 0) * 100)) for s, n, p in d["holdings"]]
         payload["sector_weights_pct"] = [(s, rnd(w * 100)) for s, w in d["sectors"][:6]]
     m = r.get("macro") or {}
@@ -446,127 +613,150 @@ CYCLICAL = ("XLK", "XLY", "XLF", "XLI", "XLB", "XLE", "XLC")
 
 
 def _p2(v):
-    return "%.2f" % v
+    return "–" if v is None else "%.2f" % v
 
 
-def _trend_lines(name, price, ma50, ma200, rsi14, r1m, r3m, hi52=None):
-    out = []
-    if ma50 and ma200:
-        pos = ("above both" if price >= ma50 and price >= ma200 else "below both" if price < ma50 and price < ma200
-               else "between")
-        out.append("• Price %s is **%s** the 50-day (%s) and 200-day (%s) averages." % (_p2(price), pos, _p2(ma50), _p2(ma200)))
-        out.append("• The 50-day is %s the 200-day: the longer-term trend structure is **%s**." % (
-            "above" if ma50 >= ma200 else "below", "up" if ma50 >= ma200 else "down"))
-    elif ma50:
-        out.append("• Price is %s the 50-day average (%s); not enough history for the 200-day." % ("above" if price >= ma50 else "below", _p2(ma50)))
-    if rsi14 is not None:
-        zone = "overbought (≥70)" if rsi14 >= 70 else "oversold (≤30)" if rsi14 <= 30 else "weak side of neutral" if rsi14 < 45 else "strong side of neutral" if rsi14 > 55 else "neutral"
-        out.append("• RSI(14) %.0f: %s." % (rsi14, zone))
-    if r1m is not None and r3m is not None:
-        out.append("• Momentum: %+.1f%% over 1 month, %+.1f%% over 3 months (%s)." % (
-            r1m, r3m, "both rising" if r1m > 0 and r3m > 0 else "both falling" if r1m < 0 and r3m < 0 else "mixed"))
-    if hi52:
-        out.append("• %.1f%% below its 52-week high (%s)." % ((1 - price / hi52) * 100, _p2(hi52)))
-    return out
-
-
-def _risk_lines(r, extra=()):
-    out = list(extra)
+def _events_today_lines(r):
     m = r.get("macro") or {}
+    ev = m.get("events")
+    out = []
     if m.get("VIX"):
         v, ch = m["VIX"]
-        out.append("• VIX %.1f (%+.1f): %s." % (v, ch, "calm conditions" if v < 16 else "elevated, expect bigger daily swings" if v < 25 else "stressed market, wide swings likely"))
+        out.append("• VIX %.1f (%+.1f): %s." % (v, ch, "calm, smaller intraday swings" if v < 16 else
+                                                 "elevated, wider intraday swings: give stops room or trade smaller" if v < 25 else
+                                                 "stressed, very wide swings: size down"))
     if m.get("US10Y"):
         y, ch = m["US10Y"]
         if abs(ch) >= 0.05:
-            out.append("• US 10-year yield %s %.2f pts to %.2f%%: a big yield move can pressure rate-sensitive and growth stocks." % ("up" if ch > 0 else "down", abs(ch), y))
-    ev = m.get("events")
+            out.append("• 10-year yield %s %.2f pts (%.2f%%): watch rate-sensitive groups (tech, real estate, utilities)." % (
+                "up" if ch > 0 else "down", abs(ch), y))
     if ev:
-        out.append("• This week (USD high-impact): " + "; ".join("%s <t:%d:f>" % (t, int(w.timestamp())) for w, t, f, p in ev[:4]) + ".")
+        now = dt.datetime.now(UTC)
+        today = [x for x in ev if x[0].astimezone(NY).date() == now.astimezone(NY).date()]
+        for w, t, f, p in today[:3]:
+            out.append("• ⚠️ %s at <t:%d:t>: no new entries 30 min either side." % (t, int(w.timestamp())))
+        later = [x for x in ev if x not in today]
+        if later:
+            out.append("• Later this week: " + "; ".join("%s <t:%d:f>" % (t, int(w.timestamp())) for w, t, f, p in later[:3]) + ".")
     elif ev == []:
         out.append("• No USD high-impact data left this week.")
-    return out or ["• No macro data available."]
+    return out
 
 
-def _cases(name, price, ma50, ma200, hi52=None, lo52=None):
-    """Conditional bull/bear lines from where price sits relative to its 50/200-day averages."""
-    lo, hi = sorted([ma50, ma200])
-    nxt_hi = (" Next reference: the 52-week high %s." % _p2(hi52)) if hi52 else ""
-    nxt_lo = (" Next reference: the 52-week low %s." % _p2(lo52)) if lo52 else ""
-    if price < lo:
-        return ["• Bull: if %s reclaims %s and then %s, the trend structure turns back up." % (name, _p2(lo), _p2(hi)),
-                "• Bear: if it keeps closing below %s, the downtrend extends.%s" % (_p2(lo), nxt_lo)]
-    if price < hi:
-        return ["• Bull: if %s holds %s and climbs back over %s, the uptrend structure is restored." % (name, _p2(lo), _p2(hi)),
-                "• Bear: if it closes below %s, the trend weakens further.%s" % (_p2(lo), nxt_lo)]
-    return ["• Bull: if %s stays above %s, the uptrend remains intact.%s" % (name, _p2(hi), nxt_hi),
-            "• Bear: if it closes back below %s, momentum fades; below %s the trend breaks." % (_p2(hi), _p2(lo))]
+def _intraday_read(name, i, atr_d=None):
+    """Bias, levels and scenarios for one instrument from its intraday data."""
+    L = []
+    price, vw = i["price"], i["vwap"]
+    above_vw = vw is not None and price >= vw
+    orb_up, orb_dn = i["trig_long"], i["trig_short"]
+    if i["or_complete"]:
+        orb_state = ("above the opening range" if price > i["orh"] else "below the opening range" if price < i["orl"] else "inside the opening range")
+    else:
+        orb_state = "opening range still forming"
+    score = (1 if above_vw else -1 if vw is not None else 0) + (1 if price > (i["orh"] or 1e18) else -1 if price < (i["orl"] or -1e18) else 0)
+    bias = "LONG bias" if score >= 2 else "SHORT bias" if score <= -2 else "NEUTRAL / chop"
+    L.append("**Bias: %s**" % bias)
+    L.append("• Price %s VWAP (%s) and %s." % ("above" if above_vw else "below", _p2(vw), orb_state))
+    if i["gap_pct"] is not None and abs(i["gap_pct"]) >= 0.3:
+        filled = (i["lod"] is not None and i["lod"] <= i["prev_close"]) if i["gap_pct"] > 0 else (i["hod"] is not None and i["hod"] >= i["prev_close"])
+        L.append("• Gapped %s %.2f%% at the open; the gap %s (prev. close %s)." % (
+            "up" if i["gap_pct"] > 0 else "down", abs(i["gap_pct"]), "has filled" if filled else "is still open", _p2(i["prev_close"])))
+    if orb_up and orb_dn:
+        L.append("• Opening range broke both ways (down %s, up %s): a two-sided, choppy session so far." % (orb_dn["time"], orb_up["time"]))
+    L.append("\n**Levels to watch**")
+    above = sorted([(v, n) for n, v in (("prev. day high", i["pdh"]), ("pre-market high", i["pmh"]), ("high of day", i["hod"]),
+                                         ("opening-range high", i["orh"]), ("VWAP", vw)) if v is not None and v > price])[:3]
+    below = sorted([(v, n) for n, v in (("prev. day low", i["pdl"]), ("pre-market low", i["pml"]), ("low of day", i["lod"]),
+                                         ("opening-range low", i["orl"]), ("VWAP", vw), ("prev. close", i["prev_close"])) if v is not None and v < price],
+                   reverse=True)[:3]
+    if above:
+        L.append("• Resistance: " + ", ".join("%s (%s)" % (_p2(v), n) for v, n in above) + ".")
+    if below:
+        L.append("• Support: " + ", ".join("%s (%s)" % (_p2(v), n) for v, n in below) + ".")
+    L.append("\n**Volume & volatility**")
+    if i["rvol"]:
+        L.append("• Relative volume %.2f× normal for this time: %s." % (i["rvol"], "strong participation, moves more likely to follow through" if i["rvol"] >= 1.5 else
+                                                                           "thin, breakouts more likely to fail" if i["rvol"] < 0.7 else "normal participation"))
+    if atr_d and i["hod"] is not None:
+        used = (i["hod"] - i["lod"]) / atr_d * 100
+        L.append("• Day range %s = %.0f%% of the daily ATR (%s)%s." % (_p2(i["hod"] - i["lod"]), used, _p2(atr_d),
+                 ": most of a normal day's move is done, chasing is riskier" if used >= 80 else ": room left for movement" if used <= 50 else ""))
+    if i["atr5"]:
+        L.append("• Typical 5-minute move: %s. A stop tighter than that is likely noise." % _p2(i["atr5"]))
+    L.append("\n**If / then (intraday)**")
+    ref = vw if vw is not None else price
+    ups = sorted(v for v in (i["pdh"], i["pmh"], i["hod"], i["orh"]) if v is not None and v > max(price, ref))
+    dns = sorted((v for v in (i["pdl"], i["pml"], i["lod"], i["orl"], i["prev_close"]) if v is not None and v < min(price, ref)), reverse=True)
+    up_t = ups[0] if ups else None  # next level beyond VWAP on the upside
+    dn_t = dns[0] if dns else None  # next level beyond VWAP on the downside
+    if vw is not None:
+        if above_vw:
+            L.append("• Bull: holds above VWAP %s%s → next %s." % (_p2(vw), (" and the opening-range high %s" % _p2(i["orh"])) if i["orh"] and price > i["orh"] else "", _p2(up_t) if up_t else "new highs"))
+            L.append("• Bear: a 5m close back below VWAP %s → the bias flips; next %s." % (_p2(vw), _p2(dn_t) if dn_t else "the low of day"))
+        else:
+            L.append("• Bull: reclaims VWAP %s on a 5m close → the bias flips up; next %s." % (_p2(vw), _p2(up_t) if up_t else "the high of day"))
+            L.append("• Bear: stays below VWAP %s → next %s." % (_p2(vw), _p2(dn_t) if dn_t else "new lows"))
+    return L
 
 
 def rules_brief(r):
-    """A factual read of the gathered data with fixed rules. No AI, no invented causes."""
+    """A day-trading read of the gathered data with fixed rules. No AI, no invented causes."""
     news = r.get("news") or []
     L = []
     if r["mode"] == "overview":
         rows = [x for x in r["data"]["rows"] if not x.get("error")]
         spy = r["data"]["spy"]
-        sect = sorted([x for x in rows if x["ticker"] in SECTORS], key=lambda x: -(x.get("rs1m") or -999))
-        L.append("**What's moving**")
+        sect = sorted([x for x in rows if x["ticker"] in SECTORS and x.get("rs_today") is not None], key=lambda x: -x["rs_today"])
         if spy:
-            up = sum(1 for x in sect if x["chg_pct"] > 0)
-            L.append("• SPY %+.2f%% today; %d of %d sectors up." % (spy["chg_pct"], up, len(sect)))
-            day = sorted(sect, key=lambda x: -x["chg_pct"])
-            if day:
-                L.append("• Best today: %s %+.2f%% · worst: %s %+.2f%%." % (day[0]["ticker"], day[0]["chg_pct"], day[-1]["ticker"], day[-1]["chg_pct"]))
-        for h in news[:3]:
-            L.append("• Headline: %s" % h["title"])
-        if news:
-            L.append("_Headlines are context, not confirmed causes._")
-        L.append("\n**Trend & momentum (SPY)**")
-        if spy:
-            L += _trend_lines("SPY", spy["price"], spy["ma50"], spy["ma200"], spy["rsi"], spy["r1m"], spy["r3m"])
-        L.append("\n**Sector rotation**")
+            L.append("**Tape**")
+            above = sum(1 for x in sect if x.get("vs_vwap") is not None and x["vs_vwap"] >= 0)
+            L.append("• SPY %+.2f%% today, %s VWAP; %d/11 sectors above their VWAP." % (spy["chg_pct"], "above" if spy["price"] >= (spy["vwap"] or 0) else "below", above))
+            qqq = next((x for x in rows if x["ticker"] == "QQQ"), None)
+            iwm = next((x for x in rows if x["ticker"] == "IWM"), None)
+            if qqq and iwm:
+                lead = max((("QQQ (tech/growth)", qqq["chg_pct"]), ("IWM (small caps)", iwm["chg_pct"]), ("SPY", spy["chg_pct"])), key=lambda x: x[1])
+                L.append("• Leading index today: %s %+.2f%%." % lead)
         if sect:
-            L.append("• 1M leaders vs SPY: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs1m"]) for x in sect[:3]) + ".")
-            L.append("• 1M laggards vs SPY: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs1m"]) for x in sect[-3:][::-1]) + ".")
-            d = [x["rs1m"] for x in sect if x["ticker"] in DEFENSIVE]
-            c = [x["rs1m"] for x in sect if x["ticker"] in CYCLICAL]
-            if d and c:
-                gap = sum(d) / len(d) - sum(c) / len(c)
-                L.append("• Defensive sectors are %s cyclicals by %.1f pts over 1 month: %s." % (
-                    "beating" if gap > 0 else "trailing", abs(gap),
-                    "a risk-off tone (money favouring safety)" if gap > 1 else "a risk-on tone (money favouring growth)" if gap < -1 else "no strong rotation signal"))
-            above200 = sum(1 for x in sect if x["ma200"] and x["price"] >= x["ma200"])
-            L.append("• Breadth: %d/11 sectors above their 200-day average." % above200)
-        L.append("\n**Risks & catalysts**")
-        L += _risk_lines(r)
-        if spy and spy["ma50"] and spy["ma200"]:
-            L.append("\n**Bull case / bear case**")
-            L += _cases("SPY", spy["price"], spy["ma50"], spy["ma200"])
+            L.append("\n**Sector rotation (today vs SPY)**")
+            L.append("• Strongest: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs_today"]) for x in sect[:3]) + ".")
+            L.append("• Weakest: " + ", ".join("%s %s (%+.1f)" % (x["ticker"], SECTORS[x["ticker"]], x["rs_today"]) for x in sect[-3:][::-1]) + ".")
+            dfn = [x["rs_today"] for x in sect if x["ticker"] in DEFENSIVE]
+            cyc = [x["rs_today"] for x in sect if x["ticker"] in CYCLICAL]
+            if dfn and cyc:
+                gap = sum(dfn) / len(dfn) - sum(cyc) / len(cyc)
+                L.append("• Defensives vs cyclicals today: %+.1f pts → %s." % (gap, "risk-off (money hiding in safety)" if gap > 0.3 else
+                                                                            "risk-on (money chasing growth)" if gap < -0.3 else "no clear rotation"))
+            strong_rv = [x["ticker"] for x in sect if x.get("rvol") and x["rvol"] >= 1.5]
+            if strong_rv:
+                L.append("• Unusual volume (≥1.5× RVOL): %s." % ", ".join(strong_rv))
+        if spy:
+            L.append("\n**SPY**")
+            L += _intraday_read("SPY", spy)
     else:
-        d = r["data"]
-        L.append("**What's moving**")
-        vr = (d["vol"] / d["avg_vol"]) if d["avg_vol"] else None
-        L.append("• %s %+.2f%% (%+.2f)%s." % (d["ticker"], d["chg_pct"], d["chg"],
-                                              (" on %.2f× average volume (%s)" % (vr, "heavy, a more convincing move" if vr >= 1.3 else "light, a less convincing move" if vr <= 0.7 else "normal")) if vr else ""))
-        for h in news[:3]:
-            L.append("• Headline: %s" % h["title"])
-        if news:
-            L.append("_Headlines are context, not confirmed causes._")
-        L.append("\n**Trend & momentum**")
-        L += _trend_lines(d["ticker"], d["price"], d["ma50"], d["ma200"], d["rsi"], d["r1m"], d["r3m"], d["hi52"])
-        extra = []
-        if d["holdings"]:
-            top = sum((p or 0) for s, n, p in d["holdings"]) * 100
-            if top:
-                extra.append("• Concentration: the top 10 holdings are %.0f%% of the fund%s." % (top, ", so a few stocks drive it" if top >= 40 else ""))
-        if d["sectors"] and d["sectors"][0][1] >= 0.3:
-            extra.append("• Sector tilt: %.0f%% %s." % (d["sectors"][0][1] * 100, d["sectors"][0][0].replace("_", " ")))
-        L.append("\n**Risks & catalysts**")
-        L += _risk_lines(r, extra)
-        if d["ma50"] and d["ma200"]:
-            L.append("\n**Bull case / bear case**")
-            L += _cases(d["ticker"], d["price"], d["ma50"], d["ma200"], d["hi52"], d["lo52"])
+        d, i = r["data"], r.get("intra")
+        if i:
+            L += _intraday_read(d["ticker"], i, d.get("atr_d"))
+        else:
+            L.append("**Intraday data unavailable**: daily context only. 50-day %s, 200-day %s, RSI %s." % (
+                _p2(d["ma50"]), _p2(d["ma200"]), "%.0f" % d["rsi"] if d["rsi"] else "n/a"))
+        ht = r.get("holdings_today") or {}
+        if ht:
+            best = max(ht.items(), key=lambda x: x[1])
+            worst = min(ht.items(), key=lambda x: x[1])
+            L.append("\n**Holdings**")
+            L.append("• Top holdings today: best %s %+.1f%%, worst %s %+.1f%%. The biggest holdings drive the ETF's intraday moves." % (best[0], best[1], worst[0], worst[1]))
+    L.append("\n**Timing & catalysts**")
+    i0 = r["data"]["spy"] if r["mode"] == "overview" else r.get("intra")
+    if i0 and i0["live"]:
+        left = int((i0["close_at"] - i0["now"]).total_seconds() // 60)
+        L.append("• %d min to the close%s; flat by %s ET." % (left, " (early close today)" if i0["early_close"] else "", i0["flat_by"].strftime("%H:%M")))
+    elif i0 and i0["early_close"]:
+        L.append("• That session closed early at %s ET." % i0["close_at"].strftime("%H:%M"))
+    L += _events_today_lines(r)
+    for h in news[:3]:
+        L.append("• Headline: %s" % h["title"])
+    if news:
+        L.append("_Headlines are context, not confirmed causes._")
     return "\n".join(L)
 
 
@@ -583,18 +773,17 @@ def preview(r):
             if row.get("error"):
                 lines.append("%-5s no data" % row["ticker"])
                 continue
-            lines.append("%-5s %9.2f  1D %s  1M %s  3M %s  RS1M %s" % (
-                row["ticker"], row["price"], _fmt_pct(row["chg_pct"]), _fmt_pct(row["r1m"]), _fmt_pct(row["r3m"]),
-                _fmt_pct(row.get("rs1m"))))
+            lines.append("%-5s %9.2f  today %s  vsVWAP %s  vsSPY %s  ORB %s  RVOL %s" % (
+                row["ticker"], row["price"], _fmt_pct(row["chg_pct"]), _fmt_pct(row.get("vs_vwap")), _fmt_pct(row.get("rs_today")),
+                ("U" if row.get("trig_long") else "") + ("D" if row.get("trig_short") else "") or "-",
+                ("%.2f" % row["rvol"]) if row.get("rvol") else "-"))
         return "\n".join(lines)
-    d = r["data"]
+    d, i = r["data"], r.get("intra") or {}
     return "\n".join([
-        "%s (%s) %s  %.2f  %s  state=%s" % (d["ticker"], d["name"], d["type"], d["price"], _fmt_pct(d["chg_pct"]), d["market_state"]),
-        "52w %.2f-%.2f  YTD %s 1M %s 3M %s 1Y %s" % (d["lo52"], d["hi52"], _fmt_pct(d["ytd"]), _fmt_pct(d["r1m"]),
-                                                    _fmt_pct(d["r3m"]), _fmt_pct(d["r1y"])),
-        "MA50 %s MA200 %s RSI %s  vol %s vs avg %s" % (d["ma50"] and round(d["ma50"], 2), d["ma200"] and round(d["ma200"], 2),
-                                                      d["rsi"] and round(d["rsi"]), d["vol"], d["avg_vol"]),
-        "ER %s AUM %s holdings %s sectors %s" % (d["expense_ratio"], d["aum"], [h[0] for h in d["holdings"]], d["sectors"][:3]),
+        "%s (%s) %.2f  %s  state=%s" % (d["ticker"], d["name"], d["price"], _fmt_pct(d["chg_pct"]), d["market_state"]),
+        "VWAP %s  OR %s-%s  gap %s  RVOL %s  PDH/PDL %s/%s  PMH/PML %s/%s" % (
+            _p2(i.get("vwap")), _p2(i.get("orl")), _p2(i.get("orh")), _fmt_pct(i.get("gap_pct")),
+            ("%.2f" % i["rvol"]) if i.get("rvol") else "-", _p2(i.get("pdh")), _p2(i.get("pdl")), _p2(i.get("pmh")), _p2(i.get("pml"))),
     ])
 
 
