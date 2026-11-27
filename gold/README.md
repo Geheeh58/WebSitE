@@ -124,6 +124,8 @@ Options: **depth** `extended` (default: data + macro + headlines + analysis) or 
 
 **Overview:** a table of every ETF with today's change, vs VWAP, vs SPY, opening-range breakout direction and RVOL; strongest/weakest sectors vs SPY today; breadth (sectors above VWAP, breakouts up/down); SPY's key levels and breakout plans.
 
+**🏆 Top 3 for today** (always the final message, for any `/market` query): the best three long day-trade setups across the 16 ETFs, ranked by fixed rules. To qualify an ETF must be above VWAP with an opening-range breakout up that hasn't failed (or be within reach of the range high), not already at its 2R target, and not have broken down first. Ranked by strength vs SPY today, distance above VWAP, relative volume and freshness (extended moves are marked "wait for a pullback"). Each pick has an entry (buy now / buy stop), stop at the range midpoint, 2R target, risk per share and, with `max_loss`, the share count and position cost. If fewer than three qualify it says so; if none do, it says "no clear edge: skipping is a valid trade". When the market is closed it shows the last session's ranking for review.
+
 **Analysis embed** (extended), headings: bias, levels to watch, volume & volatility, (sector rotation), if / then scenarios, timing & catalysts (today's USD events with a "no entries 30 min either side" warning, VIX, yields, headlines).
 - **Free by default: "Automated read"**, written by fixed rules from the data. Headlines are context, never claimed as causes.
 - **Optional paid upgrade: Claude's brief** with web search if `ANTHROPIC_API_KEY` is set (and `pip install -r gold/requirements-ai.txt`); falls back to the automated read if it fails.

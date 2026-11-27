@@ -128,7 +128,7 @@ async def market_cmd(interaction: discord.Interaction, query: str, depth: app_co
 
     try:
         async with _market_lock:  # one fetch at a time; results are cached per ticker for 5 minutes
-            r = await asyncio.wait_for(asyncio.to_thread(market.research, query, mode), timeout=60)
+            r = await asyncio.wait_for(asyncio.to_thread(market.research, query, mode), timeout=90)
     except market.InvalidTicker as e:
         log("/market %s from %s: invalid ticker (%s)" % (query, who, e))
         await interaction.edit_original_response(content="❌ Unknown or invalid ticker `%s`: %s. Try SPY, QQQ, IWM, ^GSPC, or `overview`." % (query[:20], e))
@@ -157,6 +157,12 @@ async def market_cmd(interaction: discord.Interaction, query: str, depth: app_co
                 log("/market %s from %s: automated read failed: %s: %s" % (query, who, type(e).__name__, e))
                 r["notes"].append("Analysis unavailable (%s). Data above is complete." % type(e).__name__)
         embeds += brief or []
+    try:
+        top3 = md.top3_embed(r, max_loss)  # always the final message
+    except Exception as e:
+        log("/market %s from %s: top-3 failed: %s: %s" % (query, who, type(e).__name__, e))
+        top3 = None
+        r["notes"].append("Top-3 ranking unavailable (%s)." % type(e).__name__)
     md.notes_field(data_embed, r["notes"])
 
     try:
@@ -164,6 +170,8 @@ async def market_cmd(interaction: discord.Interaction, query: str, depth: app_co
         await interaction.edit_original_response(content=None, embeds=msgs[0])
         for m in msgs[1:]:
             await interaction.followup.send(embeds=m)
+        if top3:
+            await interaction.followup.send(embeds=[top3])
     except Exception as e:
         log("/market %s from %s: could not post the reply (%s). Check the bot can View Channel, Send Messages and Embed Links there." % (query, who, e))
         return

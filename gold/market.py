@@ -326,6 +326,65 @@ def orb_setups(i, max_loss=None):
     return out
 
 
+def top_picks(rows, n=3, max_loss=None):
+    """Rank ETFs for a long day trade by fixed rules. Returns (picks, skipped_reasons).
+
+    Eligible only if: opening range complete, price above VWAP, and either an opening-range
+    breakout up that hasn't failed (price still above the range midpoint) or price within
+    0.3 x the range of the range high (a breakout to watch). Excluded if price already
+    reached the 2R target (move done) or the range broke down without recovering.
+    Score = 2 x strength vs SPY today + % above VWAP + volume bonus (RVOL above 1, capped)
+            + 1 for a confirmed breakout - 1 if extended (> 1R past the breakout price)."""
+    picks, skipped = [], {}
+    for x in rows:
+        if x.get("error") or not x.get("or_complete") or x.get("orh") is None or not x.get("vwap"):
+            continue
+        t, price = x["ticker"], x["price"]
+        mid = (x["orh"] + x["orl"]) / 2
+        rng = x["orh"] - x["orl"]
+        if price < x["vwap"]:
+            skipped[t] = "below VWAP"
+            continue
+        trig = x.get("trig_long")
+        if trig:
+            if price <= mid:
+                skipped[t] = "breakout failed (back below range midpoint)"
+                continue
+            entry_ref = trig["price"]
+        elif price >= x["orh"] - 0.3 * rng:
+            entry_ref = x["orh"]  # not broken out yet: entry is a 5m close above the range high
+        else:
+            skipped[t] = "no breakout and not near the range high"
+            continue
+        risk = entry_ref - mid
+        if risk <= 0:
+            continue
+        target = entry_ref + 2 * risk
+        if price >= target:
+            skipped[t] = "already hit its 2R target (move done)"
+            continue
+        if x.get("trig_short") and not trig:
+            skipped[t] = "broke down first"
+            continue
+        extended = trig and price > entry_ref + risk
+        rv = x.get("rvol") or 1.0
+        score = 2 * (x.get("rs_today") or 0) + (x.get("vs_vwap") or 0) + min(max(rv - 1, 0), 1.5) \
+            + (1 if trig else 0) - (1 if extended else 0)
+        # If already triggered, a fresh entry now uses the current price with the same stop.
+        entry = price if trig else x["orh"]
+        risk_now = entry - mid
+        p = {"ticker": t, "name": SECTORS.get(t, ""), "score": score, "price": price, "entry": entry,
+             "stop": mid, "target": entry + 2 * risk_now, "risk": risk_now, "triggered": bool(trig),
+             "trig_time": trig["time"] if trig else None, "extended": bool(extended), "rvol": x.get("rvol"),
+             "rs_today": x.get("rs_today"), "vs_vwap": x.get("vs_vwap"), "chg_pct": x.get("chg_pct")}
+        if max_loss and risk_now > 0:
+            p["shares"] = int(max_loss // risk_now)
+            p["loss"] = p["shares"] * risk_now
+        picks.append(p)
+    picks.sort(key=lambda p: -p["score"])
+    return picks[:n], skipped
+
+
 def holdings_today(symbols):
     """Today's % change for a few holdings (one spark request). {} on failure."""
     if not symbols:
@@ -504,6 +563,16 @@ def research(query, depth="extended"):
     data, hit = _cached(("data", key), overview_data if mode == "overview" else (lambda: ticker_data(key)))
     out = {"mode": mode, "key": key, "data": data, "cached": hit, "fetched": dt.datetime.now(UTC),
            "depth": depth, "notes": []}
+    # Universe scan for the "Top 3 for today" section (shared cache with /market overview)
+    if mode == "overview":
+        out["universe"] = data["rows"]
+    else:
+        try:
+            ov, _ = _cached(("data", "overview"), overview_data)
+            out["universe"] = ov["rows"]
+        except Exception as e:
+            out["universe"] = None
+            out["notes"].append("Top-3 scan unavailable (%s)." % type(e).__name__)
     if mode == "ticker":
         try:
             out["intra"], _ = _cached(("intra", key), lambda: intraday(key))

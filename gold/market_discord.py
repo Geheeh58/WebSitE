@@ -251,6 +251,45 @@ def brief_embeds(r, text, model, color):
     return out
 
 
+def top3_embed(r, max_loss=None):
+    """Final embed: the best 3 long day-trade setups across the 16 ETFs, by fixed rules."""
+    rows = r.get("universe")
+    if not rows:
+        return None
+    picks, skipped = M.top_picks(rows, 3, max_loss)
+    spy = next((x for x in rows if x["ticker"] == "SPY" and not x.get("error")), None)
+    live = bool(spy and spy.get("live"))
+    when = "right now" if live else "from the last session (for review; refreshes live when the market is open)"
+    e = discord.Embed(title="🏆 Top 3 for today: long day-trade setups", color=GREEN if picks else GREY, timestamp=r["fetched"])
+    lines = ["Best setups %s, ranked by fixed rules across SPY, QQQ, DIA, IWM, VTI and the 11 sector ETFs." % when, ""]
+    if spy and spy.get("vwap") and spy["price"] < spy["vwap"]:
+        lines.append("⚠️ **SPY is below its VWAP**: the broad market is weak today; longs are swimming against the tide.\n")
+    for k, p in enumerate(picks, 1):
+        how = ("breakout confirmed %s ET%s" % (p["trig_time"], ", **extended**: better to wait for a pullback toward VWAP" if p["extended"] else "")
+               if p["triggered"] else "**not triggered yet**: enter only on a 5m close above %.2f" % p["entry"])
+        size = ""
+        if "shares" in p:
+            size = ("\n   Size for $%g max loss: **%d sh** (≈$%.2f at the stop, ≈$%.0f position)" % (max_loss, p["shares"], p["loss"], p["shares"] * p["entry"])
+                    if p["shares"] else "\n   Doesn't fit a $%g max loss (risk %.2f/sh)" % (max_loss, p["risk"]))
+        lines.append("**%d. %s**%s · score %.1f\n   %s **%.2f** · SL **%.2f** (range mid) · TP **%.2f** (2R) · risk %.2f/sh%s\n   _%s · today %s · vs SPY %s · %s VWAP · RVOL %s_" % (
+            k, p["ticker"], (" %s" % p["name"]) if p["name"] else "", p["score"],
+            ("Buy now ≈" if live else "Entry was ≈") if p["triggered"] else ("Buy stop" if live else "Buy-stop level"), p["entry"], p["stop"], p["target"], p["risk"], size,
+            how, _pct(p["chg_pct"]), _pct(p["rs_today"], 1), _pct(p["vs_vwap"], 1) + " vs", ("%.2f×" % p["rvol"]) if p["rvol"] else "n/a"))
+    if not picks:
+        lines.append("**No ETF passes the rules right now. No clear edge: skipping is a valid trade.**")
+    elif len(picks) < 3:
+        lines.append("_Only %d passed the rules; no filler picks._" % len(picks))
+    if skipped:
+        common = {}
+        for t, why in skipped.items():
+            common.setdefault(why, []).append(t)
+        lines.append("\n_Filtered out: " + "; ".join("%s (%s)" % (why, ", ".join(ts[:6])) for why, ts in common.items()) + "._")
+    lines.append("\n_Rules: above VWAP + opening-range breakout up (or within reach of it) that hasn't failed; ranked by strength vs SPY, distance above VWAP, volume, freshness. Stop at the range midpoint, target 2R, flat before the close. Free data can lag ~1 min: check the price in your broker first._")
+    e.description = _cut("\n".join(lines), 4096)
+    e.set_footer(text=_cut("Rules-based ranking, not a recommendation or guarantee · Source: %s · %s" % (M.SOURCE, M.DISCLAIMER), 2048))
+    return e
+
+
 def notes_field(e, notes):
     if notes:
         e.add_field(name="⚠️ Missing / notes", value=_cut("\n".join("• " + n for n in notes), 1024), inline=False)
