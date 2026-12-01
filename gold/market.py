@@ -740,7 +740,8 @@ def _intraday_read(name, i, atr_d=None):
         L.append("• Gapped %s %.2f%% at the open; the gap %s (prev. close %s)." % (
             "up" if i["gap_pct"] > 0 else "down", abs(i["gap_pct"]), "has filled" if filled else "is still open", _p2(i["prev_close"])))
     if orb_up and orb_dn:
-        L.append("• Opening range broke both ways (down %s, up %s): a two-sided, choppy session so far." % (orb_dn["time"], orb_up["time"]))
+        first, second = sorted([(orb_up["time"], "up"), (orb_dn["time"], "down")])
+        L.append("• Opening range broke both ways (%s %s, then %s %s): a two-sided, choppy session so far." % (first[1], first[0], second[1], second[0]))
     L.append("\n**Levels to watch**")
     above = sorted([(v, n) for n, v in (("prev. day high", i["pdh"]), ("pre-market high", i["pmh"]), ("high of day", i["hod"]),
                                          ("opening-range high", i["orh"]), ("VWAP", vw)) if v is not None and v > price])[:3]
